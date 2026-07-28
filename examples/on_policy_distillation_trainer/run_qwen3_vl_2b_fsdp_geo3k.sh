@@ -10,8 +10,8 @@ STUDENT_MODEL=${STUDENT_MODEL:-Qwen/Qwen3-VL-2B-Instruct}
 TEACHER_MODEL=${TEACHER_MODEL:-Qwen/Qwen3-VL-8B-Instruct}
 
 NNODES=${NNODES:-1}
-NGPUS_PER_NODE=${NGPUS_PER_NODE:-2}
-TEACHER_WORLD_SIZE=${TEACHER_WORLD_SIZE:-2}
+NGPUS_PER_NODE=${NGPUS_PER_NODE:-3}
+TEACHER_WORLD_SIZE=${TEACHER_WORLD_SIZE:-1}
 
 # Use reverse KL on the teacher top-k support as the policy-gradient advantage.
 distillation_loss_mode=${DISTILLATION_LOSS_MODE:-reverse_kl_topk}
@@ -19,8 +19,8 @@ mixed_kl_alpha=${MIXED_KL_ALPHA:-0.5}
 use_policy_gradient=${USE_POLICY_GRADIENT:-true}
 distillation_topk=${DISTILLATION_TOPK:-32}
 
-train_batch_size=${TRAIN_BATCH_SIZE:-32}
-ppo_mini_batch_size=${PPO_MINI_BATCH_SIZE:-32}
+train_batch_size=${TRAIN_BATCH_SIZE:-36}
+ppo_mini_batch_size=${PPO_MINI_BATCH_SIZE:-36}
 max_prompt_length=${MAX_PROMPT_LENGTH:-2048}
 max_response_length=${MAX_RESPONSE_LENGTH:-8192}
 ppo_max_token_len_per_gpu=${PPO_MAX_TOKEN_LEN_PER_GPU:-24576}
@@ -34,7 +34,7 @@ rollout_gpu_mem_util=${ROLLOUT_GPU_MEM_UTIL:-0.8}
 teacher_tp=${TEACHER_TP:-1}
 teacher_gpu_mem_util=${TEACHER_GPU_MEM_UTIL:-0.8}
 
-total_epochs=${TOTAL_EPOCHS:-3}
+total_epochs=${TOTAL_EPOCHS:-2}
 save_freq=${SAVE_FREQ:-10}
 max_actor_ckpt_to_keep=${MAX_ACTOR_CKPT_TO_KEEP:-1}
 test_freq=${TEST_FREQ:-10}
