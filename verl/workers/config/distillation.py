@@ -22,7 +22,12 @@ from verl.utils.config import omega_conf_to_dataclass
 
 from .rollout import RolloutConfig
 
-__all__ = ["DistillationLossConfig", "DistillationTeacherModelConfig", "DistillationConfig"]
+__all__ = [
+    "DistillationLossConfig",
+    "DistillationTeacherModelConfig",
+    "VisualDeltaConfig",
+    "DistillationConfig",
+]
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -131,6 +136,9 @@ class DistillationLossConfig(BaseConfig):
                 "sampled-token k1 estimator wrt model weights does not depend on teacher log probabilities."
             )
 
+        if self.loss_mode == "visual_delta" and not self.use_policy_gradient:
+            raise ValueError("visual_delta is a token-level reward and requires use_policy_gradient=True.")
+
 
 @dataclass
 class DistillationTeacherModelConfig(BaseConfig):
@@ -227,6 +235,39 @@ class DistillationTeacherModelConfig(BaseConfig):
 
 
 @dataclass
+class VisualDeltaConfig(BaseConfig):
+    """Counterfactual visual-delta reward configuration.
+
+    When enabled, the teacher scores each student trajectory twice: once with
+    the original image and once with a patch-masked copy.  The sampled-token
+    reward is ``log p_teacher(token | full) - log p_teacher(token | masked)``.
+
+    Attributes:
+        enabled: Enable visual-delta teacher scoring.
+        mask_ratio: Fraction of image patches to replace.
+        patch_size: Patch edge length in input-image pixels.
+        mask_fill_value: RGB value used for replaced patches.
+        seed: Base seed used to deterministically derive a mask per image.
+    """
+
+    enabled: bool = False
+    mask_ratio: float = 0.7
+    patch_size: int = 14
+    mask_fill_value: int = 0
+    seed: int = 0
+
+    def __post_init__(self):
+        if not 0.0 <= self.mask_ratio <= 1.0:
+            raise ValueError(f"visual_delta.mask_ratio must be in [0, 1], got {self.mask_ratio}.")
+        if self.patch_size <= 0:
+            raise ValueError(f"visual_delta.patch_size must be positive, got {self.patch_size}.")
+        if not 0 <= self.mask_fill_value <= 255:
+            raise ValueError(
+                f"visual_delta.mask_fill_value must be an integer in [0, 255], got {self.mask_fill_value}."
+            )
+
+
+@dataclass
 class DistillationConfig(BaseConfig):
     """Configuration for on-policy distillation.
 
@@ -273,10 +314,21 @@ class DistillationConfig(BaseConfig):
     teacher_models: dict[str, DistillationTeacherModelConfig] = field(default_factory=dict)
     teacher_key: str = "data_source"
     distillation_loss: DistillationLossConfig = field(default_factory=DistillationLossConfig)
+    visual_delta: VisualDeltaConfig = field(default_factory=VisualDeltaConfig)
 
     def __post_init__(self):
         if not self.enabled:
             return
+
+        visual_delta_loss = self.distillation_loss.loss_mode == "visual_delta"
+        if self.visual_delta.enabled != visual_delta_loss:
+            raise ValueError(
+                "Visual Delta must be enabled consistently: set both "
+                "distillation.visual_delta.enabled=True and "
+                "distillation.distillation_loss.loss_mode=visual_delta."
+            )
+        if self.visual_delta.enabled and not self.distillation_loss.use_policy_gradient:
+            raise ValueError("Visual Delta requires distillation.distillation_loss.use_policy_gradient=True.")
 
         self.teacher_models = self._resolve_teacher_models()
         teacher_world_size_sum = 0

@@ -11,13 +11,17 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import asyncio
+import hashlib
 import logging
 import os
 from typing import Any, Optional
 from uuid import uuid4
 
+import numpy as np
 import torch
 from omegaconf import DictConfig
+from PIL import Image
 from torch.nn import functional as F
 
 from verl.utils.config import omega_conf_to_dataclass
@@ -25,11 +29,56 @@ from verl.workers.config import (
     DistillationConfig,
     DistillationLossConfig,
     DistillationTeacherModelConfig,
+    VisualDeltaConfig,
 )
 from verl.workers.rollout.llm_server import LLMServerClient
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
+
+
+def _derive_image_mask_seed(image: Image.Image, base_seed: int, image_index: int) -> int:
+    """Derive a stable seed so repeated rollouts of one image share a mask."""
+    digest = hashlib.sha256()
+    digest.update(str(base_seed).encode())
+    digest.update(str(image_index).encode())
+    digest.update(image.mode.encode())
+    digest.update(str(image.size).encode())
+    digest.update(image.tobytes())
+    return int.from_bytes(digest.digest()[:8], byteorder="little", signed=False)
+
+
+def _mask_image_patches(image: Image.Image, config: VisualDeltaConfig, image_index: int = 0) -> Image.Image:
+    """Return a patch-masked RGB copy without mutating the rollout image."""
+    if not isinstance(image, Image.Image):
+        raise TypeError(f"Visual Delta currently requires PIL images, got {type(image)!r}.")
+
+    rgb_image = image.convert("RGB")
+    pixels = np.asarray(rgb_image).copy()
+    height, width = pixels.shape[:2]
+    patch_size = config.patch_size
+    grid_height = (height + patch_size - 1) // patch_size
+    grid_width = (width + patch_size - 1) // patch_size
+    num_patches = grid_height * grid_width
+    num_masked = int(num_patches * config.mask_ratio + 0.5)
+    if num_masked == 0:
+        return rgb_image.copy()
+
+    seed = _derive_image_mask_seed(rgb_image, config.seed, image_index)
+    masked_indices = np.random.default_rng(seed).choice(num_patches, size=num_masked, replace=False)
+    for patch_index in masked_indices:
+        row, col = divmod(int(patch_index), grid_width)
+        row_start, col_start = row * patch_size, col * patch_size
+        pixels[
+            row_start : min(row_start + patch_size, height),
+            col_start : min(col_start + patch_size, width),
+        ] = config.mask_fill_value
+    return Image.fromarray(pixels)
+
+
+def _mask_visual_patches(images: list[Any], config: VisualDeltaConfig) -> list[Image.Image]:
+    """Create deterministic counterfactual copies for all images in a request."""
+    return [_mask_image_patches(image, config, image_index=i) for i, image in enumerate(images)]
 
 
 def _get_teacher_sampling_params(
@@ -85,6 +134,7 @@ class AsyncTeacherLLMServerManager:
     ):
         self.distillation_config: DistillationConfig = omega_conf_to_dataclass(config.distillation)
         self.distillation_loss_config: DistillationLossConfig = self.distillation_config.distillation_loss
+        self.visual_delta_config: VisualDeltaConfig = self.distillation_config.visual_delta
         self.teacher_key: str = self.distillation_config.teacher_key
 
         self.teacher_model_configs: dict[str, DistillationTeacherModelConfig] = self.distillation_config.teacher_models
@@ -119,23 +169,53 @@ class AsyncTeacherLLMServerManager:
         mm_processor_kwargs: Optional[dict[str, Any]] = None,
         routing_key: Optional[str] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Compute teacher log probabilities for a single unpadded sequence."""
+        """Compute teacher scores for a single unpadded student sequence.
+
+        In Visual Delta mode the second return value is the sampled-token
+        ``full_logprob - masked_logprob`` delta. Reusing the existing teacher
+        log-probability tensor path keeps the actor and trainer data flow
+        unchanged.
+        """
         multi_modal_data = multi_modal_data or {}
         teacher_key = self._resolve_teacher_key(routing_key)
         teacher_model_config = self.teacher_model_configs[teacher_key]
         client = self.teacher_client[teacher_key]
-        teacher_output = await client.generate(
-            request_id=uuid4().hex,
-            prompt_ids=sequence_ids,
-            sampling_params=_get_teacher_sampling_params(teacher_model_config, self.distillation_loss_config),
-            image_data=multi_modal_data.get("images"),
-            video_data=multi_modal_data.get("videos"),
-            audio_data=multi_modal_data.get("audios"),
-            mm_processor_kwargs=mm_processor_kwargs,
+        sampling_params = _get_teacher_sampling_params(teacher_model_config, self.distillation_loss_config)
+
+        async def score(modal_data: dict[str, Any]) -> tuple[torch.Tensor, torch.Tensor]:
+            teacher_output = await client.generate(
+                request_id=uuid4().hex,
+                prompt_ids=sequence_ids,
+                sampling_params=sampling_params,
+                image_data=modal_data.get("images"),
+                video_data=modal_data.get("videos"),
+                audio_data=modal_data.get("audios"),
+                mm_processor_kwargs=mm_processor_kwargs,
+            )
+            # Shapes: S, (1 or K), where S is sequence length and K is the
+            # configured top-k. Estimator modes return only the sampled token.
+            teacher_ids = torch.tensor(teacher_output.extra_fields["prompt_ids"], dtype=torch.int32)
+            teacher_logprobs = torch.tensor(teacher_output.extra_fields["prompt_logprobs"])
+            assert teacher_ids.shape[0] == teacher_logprobs.shape[0] == len(sequence_ids)
+            return teacher_ids, teacher_logprobs
+
+        if not self.visual_delta_config.enabled:
+            return await score(multi_modal_data)
+
+        images = multi_modal_data.get("images")
+        if images is None or len(images) == 0:
+            raise ValueError("Visual Delta is enabled, but the teacher request contains no images.")
+        masked_modal_data = dict(multi_modal_data)
+        masked_modal_data["images"] = _mask_visual_patches(images, self.visual_delta_config)
+
+        (full_ids, full_logprobs), (masked_ids, masked_logprobs) = await asyncio.gather(
+            score(multi_modal_data), score(masked_modal_data)
         )
-        # Shapes: # S, (1 or K), where S is the response length, K is either 1 or topk depending on
-        # the distillation loss settings.
-        teacher_ids = torch.tensor(teacher_output.extra_fields["prompt_ids"], dtype=torch.int32)
-        teacher_logprobs = torch.tensor(teacher_output.extra_fields["prompt_logprobs"])
-        assert teacher_ids.shape[0] == teacher_logprobs.shape[0] == len(sequence_ids)
-        return teacher_ids, teacher_logprobs
+        if not torch.equal(full_ids, masked_ids):
+            raise RuntimeError("Full and masked teacher passes returned different token ids.")
+        if full_logprobs.shape != masked_logprobs.shape:
+            raise RuntimeError(
+                "Full and masked teacher passes returned different log-probability shapes: "
+                f"{full_logprobs.shape} != {masked_logprobs.shape}."
+            )
+        return full_ids, full_logprobs - masked_logprobs

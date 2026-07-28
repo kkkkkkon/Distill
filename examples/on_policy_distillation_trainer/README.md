@@ -24,3 +24,25 @@ the single-teacher scripts. The MOPD script exposes per-teacher overrides.
 - `distillation.distillation_loss.mixed_kl_alpha=0.5` weights forward KL; reverse KL receives `0.5`
 - `distillation.distillation_loss.use_policy_gradient=True|False`
 - `distillation.distillation_loss.topk=64`
+
+## Perp / Visual Delta Distillation
+
+`run_qwen3_vl_2b_geo3k_perp_fsdp.sh` inherits every training default from
+`run_qwen3_vl_2b_fsdp_geo3k.sh` and replaces the ordinary teacher objective
+with a token-level visual delta:
+
+```text
+log p_teacher(token | full image) - log p_teacher(token | patch-masked image)
+```
+
+The feature is disabled by default. It requires all three settings below:
+
+- `distillation.visual_delta.enabled=True`
+- `distillation.distillation_loss.loss_mode=visual_delta`
+- `distillation.distillation_loss.use_policy_gradient=True`
+
+Masking defaults to 70% of 14x14 image patches. Override it with
+`VISUAL_DELTA_MASK_RATIO`, `VISUAL_DELTA_PATCH_SIZE`,
+`VISUAL_DELTA_MASK_FILL_VALUE`, and `VISUAL_DELTA_SEED`. Enabling this mode
+performs two teacher-forcing passes per student trajectory (full and masked);
+the student always rolls out from the full image.

@@ -810,6 +810,13 @@ distillation:
     clip_ratio: 0.2
     clip_ratio_low: 0.2
     clip_ratio_high: 0.2
+  visual_delta:
+    _target_: verl.workers.config.VisualDeltaConfig
+    enabled: false
+    mask_ratio: 0.7
+    patch_size: 14
+    mask_fill_value: 0
+    seed: 0
   n_gpus_per_node: 8
   nnodes: 0
   teacher_models:

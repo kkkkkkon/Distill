@@ -373,6 +373,38 @@ def compute_forward_kl_topk(
     return distillation_losses, distillation_metrics
 
 
+@register_distillation_loss(DistillationLossSettings(names=["visual_delta"], use_estimator=True))  # type: ignore[arg-type]
+def compute_visual_delta_loss(
+    config: ActorConfig,
+    distillation_config: DistillationConfig,
+    model_output: dict,
+    data: TensorDict,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Use the teacher's full-vs-masked log-probability delta as token reward.
+
+    ``data["teacher_logprobs"]`` carries the already-computed visual delta in
+    this mode. Returning its negative is intentional: the shared policy-
+    gradient path converts a distillation loss into an advantage with
+    ``advantages = -distillation_losses``, yielding the desired positive
+    advantage ``log p_full - log p_mask``.
+    """
+    del config, distillation_config, model_output
+    visual_delta = no_padding_2_padding(data["teacher_logprobs"], data).squeeze(-1)
+    if data["response_mask"].is_nested:
+        response_mask_bool = data["response_mask"].bool().to_padded_tensor(False)
+    else:
+        response_mask_bool = data["response_mask"].bool()
+    assert visual_delta.shape == response_mask_bool.shape
+
+    valid_delta = visual_delta[response_mask_bool]
+    metrics = {
+        "distillation/visual_delta_mean": Metric(AggregationType.MEAN, valid_delta.mean()),
+        "distillation/visual_delta_abs_mean": Metric(AggregationType.MEAN, valid_delta.abs().mean()),
+        "distillation/visual_delta_positive_fraction": Metric(AggregationType.MEAN, (valid_delta > 0).float().mean()),
+    }
+    return -visual_delta, metrics
+
+
 @register_distillation_loss(
     DistillationLossSettings(
         names=["reverse_kl", "kl", "k1", "abs", "mse", "k2", "low_var_kl", "k3"], use_estimator=True
