@@ -6,6 +6,7 @@
 set -euo pipefail
 
 visual_delta_mask_ratio=${VISUAL_DELTA_MASK_RATIO:-0.7}
+visual_delta_reward_scale=${VISUAL_DELTA_REWARD_SCALE:-1.0}
 visual_delta_patch_size=${VISUAL_DELTA_PATCH_SIZE:-14}
 visual_delta_mask_fill_value=${VISUAL_DELTA_MASK_FILL_VALUE:-0}
 visual_delta_seed=${VISUAL_DELTA_SEED:-0}
@@ -22,6 +23,7 @@ export USE_POLICY_GRADIENT=true
 
 exec bash examples/on_policy_distillation_trainer/run_qwen3_vl_2b_fsdp_geo3k.sh \
     distillation.visual_delta.enabled=True \
+    distillation.visual_delta.reward_scale=${visual_delta_reward_scale} \
     distillation.visual_delta.mask_ratio=${visual_delta_mask_ratio} \
     distillation.visual_delta.patch_size=${visual_delta_patch_size} \
     distillation.visual_delta.mask_fill_value=${visual_delta_mask_fill_value} \

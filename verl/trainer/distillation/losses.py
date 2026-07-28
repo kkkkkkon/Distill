@@ -388,7 +388,7 @@ def compute_visual_delta_loss(
     ``advantages = -distillation_losses``, yielding the desired positive
     advantage ``log p_full - log p_mask``.
     """
-    del config, distillation_config, model_output
+    del config, model_output
     visual_delta = no_padding_2_padding(data["teacher_logprobs"], data).squeeze(-1)
     if data["response_mask"].is_nested:
         response_mask_bool = data["response_mask"].bool().to_padded_tensor(False)
@@ -396,13 +396,19 @@ def compute_visual_delta_loss(
         response_mask_bool = data["response_mask"].bool()
     assert visual_delta.shape == response_mask_bool.shape
 
+    reward_scale = distillation_config.visual_delta.reward_scale
+    scaled_visual_delta = visual_delta * reward_scale
     valid_delta = visual_delta[response_mask_bool]
+    valid_scaled_delta = scaled_visual_delta[response_mask_bool]
     metrics = {
         "distillation/visual_delta_mean": Metric(AggregationType.MEAN, valid_delta.mean()),
         "distillation/visual_delta_abs_mean": Metric(AggregationType.MEAN, valid_delta.abs().mean()),
+        "distillation/visual_delta_scaled_mean": Metric(AggregationType.MEAN, valid_scaled_delta.mean()),
+        "distillation/visual_delta_scaled_abs_mean": Metric(AggregationType.MEAN, valid_scaled_delta.abs().mean()),
+        "distillation/visual_delta_reward_scale": reward_scale,
         "distillation/visual_delta_positive_fraction": Metric(AggregationType.MEAN, (valid_delta > 0).float().mean()),
     }
-    return -visual_delta, metrics
+    return -scaled_visual_delta, metrics
 
 
 @register_distillation_loss(

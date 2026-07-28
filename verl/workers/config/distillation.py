@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import math
 import os
 from dataclasses import dataclass, field
 from typing import Optional
@@ -244,6 +245,8 @@ class VisualDeltaConfig(BaseConfig):
 
     Attributes:
         enabled: Enable visual-delta teacher scoring.
+        reward_scale: Multiplier applied to the visual delta before it is used
+            as the policy-gradient advantage.
         mask_ratio: Fraction of image patches to replace.
         patch_size: Patch edge length in input-image pixels.
         mask_fill_value: RGB value used for replaced patches.
@@ -251,12 +254,15 @@ class VisualDeltaConfig(BaseConfig):
     """
 
     enabled: bool = False
+    reward_scale: float = 1.0
     mask_ratio: float = 0.7
     patch_size: int = 14
     mask_fill_value: int = 0
     seed: int = 0
 
     def __post_init__(self):
+        if not math.isfinite(self.reward_scale) or self.reward_scale < 0.0:
+            raise ValueError(f"visual_delta.reward_scale must be a finite non-negative value, got {self.reward_scale}.")
         if not 0.0 <= self.mask_ratio <= 1.0:
             raise ValueError(f"visual_delta.mask_ratio must be in [0, 1], got {self.mask_ratio}.")
         if self.patch_size <= 0:

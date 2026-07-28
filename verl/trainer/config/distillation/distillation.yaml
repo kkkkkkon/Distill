@@ -66,6 +66,10 @@ visual_delta:
   # Score each student trajectory under both the full and patch-masked image.
   enabled: false
 
+  # Multiply the full-minus-masked log-probability delta by this value before
+  # using it as the policy-gradient advantage. Lower values weaken its effect.
+  reward_scale: 1.0
+
   # Fraction of visual patches replaced in the counterfactual image.
   mask_ratio: 0.7
 

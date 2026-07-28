@@ -42,7 +42,11 @@ The feature is disabled by default. It requires all three settings below:
 - `distillation.distillation_loss.use_policy_gradient=True`
 
 Masking defaults to 70% of 14x14 image patches. Override it with
-`VISUAL_DELTA_MASK_RATIO`, `VISUAL_DELTA_PATCH_SIZE`,
+`VISUAL_DELTA_MASK_RATIO`, `VISUAL_DELTA_REWARD_SCALE`, `VISUAL_DELTA_PATCH_SIZE`,
 `VISUAL_DELTA_MASK_FILL_VALUE`, and `VISUAL_DELTA_SEED`. Enabling this mode
 performs two teacher-forcing passes per student trajectory (full and masked);
 the student always rolls out from the full image.
+
+`VISUAL_DELTA_REWARD_SCALE` defaults to `1.0` and multiplies the computed
+full-minus-masked delta before it becomes the policy-gradient advantage. Use a
+smaller value such as `0.1` or `0.2` to weaken the visual-delta update.

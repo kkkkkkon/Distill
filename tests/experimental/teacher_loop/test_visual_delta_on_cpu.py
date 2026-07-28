@@ -58,6 +58,7 @@ def test_patch_mask_is_exact_deterministic_and_does_not_mutate_input():
     ("kwargs", "message"),
     [
         ({"mask_ratio": 1.1}, "mask_ratio"),
+        ({"reward_scale": -0.1}, "reward_scale"),
         ({"patch_size": 0}, "patch_size"),
         ({"mask_fill_value": 256}, "mask_fill_value"),
     ],
@@ -75,6 +76,7 @@ def test_visual_delta_loss_requires_policy_gradient():
 def test_visual_delta_defaults_are_present_in_distillation_yaml():
     config = OmegaConf.load("verl/trainer/config/distillation/distillation.yaml")
     assert not config.visual_delta.enabled
+    assert config.visual_delta.reward_scale == pytest.approx(1.0)
     assert config.visual_delta.mask_ratio == pytest.approx(0.7)
     assert config.visual_delta.patch_size == 14
 
@@ -92,6 +94,7 @@ def test_visual_delta_hydra_overrides_match_perp_script():
                 "distillation.distillation_loss.loss_mode=visual_delta",
                 "distillation.distillation_loss.use_policy_gradient=True",
                 "distillation.visual_delta.enabled=True",
+                "distillation.visual_delta.reward_scale=0.2",
                 "distillation.visual_delta.mask_ratio=0.7",
                 "distillation.visual_delta.patch_size=14",
                 "distillation.visual_delta.mask_fill_value=0",
@@ -101,6 +104,7 @@ def test_visual_delta_hydra_overrides_match_perp_script():
 
     distillation_config = omega_conf_to_dataclass(config.distillation)
     assert distillation_config.visual_delta.enabled
+    assert distillation_config.visual_delta.reward_scale == pytest.approx(0.2)
     assert distillation_config.visual_delta.mask_ratio == pytest.approx(0.7)
     assert distillation_config.distillation_loss.loss_mode == "visual_delta"
     assert not distillation_config.distillation_loss.loss_settings.use_topk
@@ -149,7 +153,7 @@ def test_visual_delta_distillation_config_rejects_mismatched_enablement(loss_mod
         )
 
 
-def test_visual_delta_loss_exposes_delta_as_policy_gradient_advantage():
+def test_visual_delta_loss_scales_delta_before_policy_gradient_advantage():
     teacher_delta = torch.nested.as_nested_tensor([torch.tensor([[0.5], [-0.25], [0.0]])], layout=torch.jagged)
     data = TensorDict(
         {
@@ -164,13 +168,15 @@ def test_visual_delta_loss_exposes_delta_as_policy_gradient_advantage():
 
     losses, metrics = compute_visual_delta_loss(
         config=SimpleNamespace(),
-        distillation_config=SimpleNamespace(),
+        distillation_config=SimpleNamespace(visual_delta=SimpleNamespace(reward_scale=0.2)),
         model_output={},
         data=data,
     )
 
-    torch.testing.assert_close(losses, torch.tensor([[-0.5, 0.25]]))
+    torch.testing.assert_close(losses, torch.tensor([[-0.1, 0.05]]))
     assert metrics["distillation/visual_delta_mean"].aggregate() == pytest.approx(0.125)
+    assert metrics["distillation/visual_delta_scaled_mean"].aggregate() == pytest.approx(0.025)
+    assert metrics["distillation/visual_delta_reward_scale"] == pytest.approx(0.2)
     assert metrics["distillation/visual_delta_positive_fraction"].aggregate() == pytest.approx(0.5)
 
 
