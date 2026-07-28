@@ -36,6 +36,8 @@ class DistillationLossConfig(BaseConfig):
         Distillation loss function to use.
     topk (int, optional):
         Number of top tokens to consider for top-k distillation losses.
+    mixed_kl_alpha (float):
+        Weight on forward KL in mixed_kl. Reverse KL receives ``1 - mixed_kl_alpha``.
     use_task_rewards (bool):
         Whether to include task rewards alongside distillation loss.
     distillation_loss_coef (float):
@@ -47,9 +49,11 @@ class DistillationLossConfig(BaseConfig):
         very close to zero. If None, no clamping is applied.
     use_policy_gradient (bool):
         Whether to incorporate distillation loss as a reward, as done
-        by https://thinkingmachines.ai/blog/on-policy-distillation/. Recommended to use loss_mode=k1.
+        by https://thinkingmachines.ai/blog/on-policy-distillation/. Recommended to use
+        loss_mode=reverse_kl (an alias for the sampled-token k1 estimator).
         Otherwise, distillation loss is directly backpropagated as a supervised loss,
-        as in https://arxiv.org/abs/2306.13649. Recommended to use loss_mode=k3 or forward_kl_topk.
+        as in https://arxiv.org/abs/2306.13649. Recommended to use loss_mode=k3, forward_kl_topk,
+        reverse_kl_topk, or mixed_kl.
     policy_loss_mode (str):
         Name of the policy loss to use when use_policy_gradient is true.
     clip_ratio (float):
@@ -64,13 +68,14 @@ class DistillationLossConfig(BaseConfig):
 
     loss_mode: str = "k3"
     topk: Optional[int] = 128
+    mixed_kl_alpha: float = 0.5
     use_task_rewards: bool = True
     distillation_loss_coef: float = 1.0
     loss_max_clamp: Optional[float] = 10.0
     log_prob_min_clamp: Optional[float] = -10.0
 
     # Chunked top-K log-probs (opt-in, avoids [B, T, V] log_softmax buffer
-    # at long context). Only consumed by ``loss_mode='forward_kl_topk'``.
+    # at long context). Only consumed by top-k losses.
     # Default ``False`` to preserve short-context performance (chunked path
     # has ~6x time overhead at N=14K, V=152K). Set ``True`` when hitting OOM
     # at long context (>=64K tokens, V=152K) where the baseline path OOMs.
@@ -81,7 +86,7 @@ class DistillationLossConfig(BaseConfig):
     # overhead (saved-tensor total stays constant either way).
     chunked_topk_chunk_size: int = 4096
 
-    use_policy_gradient: bool = True
+    use_policy_gradient: bool = False
     policy_loss_mode: str = "vanilla"
     clip_ratio: float = 0.2
     clip_ratio_low: float = 0.2
@@ -103,24 +108,27 @@ class DistillationLossConfig(BaseConfig):
 
         self.loss_settings: DistillationLossSettings = get_distillation_loss_settings(self.loss_mode)
 
+        if not 0.0 <= self.mixed_kl_alpha <= 1.0:
+            raise ValueError(f"mixed_kl_alpha must be in [0, 1], got {self.mixed_kl_alpha}.")
+
         if self.policy_loss_mode != "vanilla":
             raise NotImplementedError(
                 f"Only vanilla policy loss is currently supported when use_policy_gradient is True, "
                 f"but got {self.policy_loss_mode}."
             )
 
-        if self.use_policy_gradient and self.loss_mode == "forward_kl_topk":
+        if self.use_policy_gradient and self.loss_mode in {"forward_kl_topk", "reverse_kl_topk", "mixed_kl"}:
             print(
-                "WARNING: forward_kl_topk is most effective as a supervised distillation loss "
+                f"WARNING: {self.loss_mode} is most effective as a supervised distillation loss "
                 "(use_policy_gradient=False). With policy gradient, the update uses only the sampled"
                 " token's logprob ∇logπ(a), so the top-k distributional signal (how non-sampled logits "
                 "should move) is largely unused."
             )
 
-        if not self.use_policy_gradient and self.loss_mode == "k1":
+        if not self.use_policy_gradient and self.loss_mode in {"reverse_kl", "k1"}:
             raise ValueError(
-                "Directly backpropagating k1 loss is incorrect since gradient of k1 loss"
-                " wrt model weights does not depend on teacher log probabilities."
+                f"Directly backpropagating {self.loss_mode} loss is incorrect since the gradient of the "
+                "sampled-token k1 estimator wrt model weights does not depend on teacher log probabilities."
             )
 
 

@@ -134,16 +134,26 @@ def compute_topk_loss(
     - student_mass: (bsz, seqlen/cp_size)
     - teacher_mass: (bsz, seqlen/cp_size)
     """
+    loss_mode = distillation_config.distillation_loss.loss_mode
+    loss_fn_names = {
+        "forward_kl_topk": "compute_forward_kl_topk",
+        "reverse_kl_topk": "compute_reverse_kl_topk",
+        "mixed_kl": "compute_mixed_kl_topk",
+    }
+    if loss_mode not in loss_fn_names:
+        raise ValueError(f"Unsupported top-k distillation loss mode: {loss_mode}")
+    loss_fn_name = loss_fn_names[loss_mode]
+
     match config.strategy:
         # VeOmni uses FSDP2 internally, so its loss computation is identical to FSDP.
         case "fsdp" | "veomni":
             import verl.trainer.distillation.fsdp.losses as fsdp_losses
 
-            distillation_loss_fn = fsdp_losses.compute_forward_kl_topk
+            distillation_loss_fn = getattr(fsdp_losses, loss_fn_name)
         case "megatron":
             import verl.trainer.distillation.megatron.losses as megatron_losses
 
-            distillation_loss_fn = megatron_losses.compute_forward_kl_topk
+            distillation_loss_fn = getattr(megatron_losses, loss_fn_name)
         case _:
             raise NotImplementedError(f"Unsupported strategy: {config.strategy=}")
 
@@ -296,14 +306,16 @@ def distillation_loss(
     return distillation_loss, distillation_metrics
 
 
-@register_distillation_loss(DistillationLossSettings(names=["forward_kl_topk"], use_topk=True))  # type: ignore[arg-type]
+@register_distillation_loss(
+    DistillationLossSettings(names=["forward_kl_topk", "reverse_kl_topk", "mixed_kl"], use_topk=True)
+)  # type: ignore[arg-type]
 def compute_forward_kl_topk(
     config: ActorConfig,
     distillation_config: DistillationConfig,
     model_output: dict,
     data: TensorDict,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
-    """Compute forward KL distillation loss and related metrics using top-k log probabilities.
+    """Collect top-k KL distillation loss and related metrics.
 
     Returns:
     - distillation_losses: (bsz, resp_len)
@@ -362,7 +374,9 @@ def compute_forward_kl_topk(
 
 
 @register_distillation_loss(
-    DistillationLossSettings(names=["kl", "k1", "abs", "mse", "k2", "low_var_kl", "k3"], use_estimator=True)
+    DistillationLossSettings(
+        names=["reverse_kl", "kl", "k1", "abs", "mse", "k2", "low_var_kl", "k3"], use_estimator=True
+    )
 )  # type: ignore[arg-type]
 def compute_distillation_loss_reverse_kl_estimator(
     config: ActorConfig,
@@ -375,6 +389,7 @@ def compute_distillation_loss_reverse_kl_estimator(
 
     Uses the kl_penalty function from core_algos which supports various KL divergence
     estimators: "kl", "k1", "abs", "mse", "k2", "low_var_kl", "k3".
+    ``reverse_kl`` is the descriptive alias for the sampled-token ``k1`` estimator.
 
     Returns:
     - distillation_losses: (bsz, resp_len)
@@ -389,8 +404,11 @@ def compute_distillation_loss_reverse_kl_estimator(
     assert teacher_log_probs.shape == student_log_probs.shape == response_mask_bool.shape
 
     loss_config: DistillationLossConfig = distillation_config.distillation_loss
+    estimator = "k1" if loss_config.loss_mode == "reverse_kl" else loss_config.loss_mode
     distillation_losses = kl_penalty(
-        logprob=student_log_probs, ref_logprob=teacher_log_probs, kl_penalty=loss_config.loss_mode
+        logprob=student_log_probs,
+        ref_logprob=teacher_log_probs,
+        kl_penalty=estimator,
     )
     # Since k1 can be negative, log the mean absolute loss.
     metrics = {

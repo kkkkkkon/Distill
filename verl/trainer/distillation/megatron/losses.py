@@ -68,6 +68,7 @@ class _VocabParallelKLDivergence(torch.autograd.Function):
         target_topk_logps: torch.Tensor,
         target_topk_indices: torch.Tensor,
         log_prob_min_clamp: Optional[float],
+        mixed_kl_alpha: float | None,
     ):
         """
         NOTE:
@@ -148,13 +149,38 @@ class _VocabParallelKLDivergence(torch.autograd.Function):
         # For out-of-shard entries, log p is set to 0 so they contribute nothing after all-reduce.
         vp_source_topk_logps[~topk_indices_in_vocab_mask] = 0
 
-        #   This computes the forward KL: KL(P || Q), where
-        #     P = target distribution (teacher top-k probs) and
-        #     Q = source distribution (student probs at those indices).
-        per_token_kl_loss = torch.sum(
+        # Student probabilities on the teacher top-k support.
+        vp_source_topk_probs = vp_source_topk_logps.exp() * topk_indices_in_vocab_mask
+
+        # Forward KL: KL(P || Q), where P is the teacher and Q is the student.
+        per_token_forward_kl = torch.sum(
             target_topk_probs * (target_topk_logps - vp_source_topk_logps),
             dim=-1,
         )  # (b, s)
+
+        if mixed_kl_alpha is None:
+            per_token_kl_loss = per_token_forward_kl
+            reverse_gradient_terms = torch.zeros_like(vp_source_topk_probs)
+            reverse_gradient_sum = torch.zeros_like(per_token_forward_kl)
+        else:
+            # Reverse KL on the same teacher top-k support: KL(Q || P).
+            per_token_reverse_kl = torch.sum(
+                vp_source_topk_probs * (vp_source_topk_logps - target_topk_logps),
+                dim=-1,
+            )
+            per_token_kl_loss = mixed_kl_alpha * per_token_forward_kl + (1.0 - mixed_kl_alpha) * per_token_reverse_kl
+
+            # For R = sum_i p_i(log p_i - log q_i),
+            # dR/dz_j = p_j(1[j in S](log p_j - log q_j + 1) - A),
+            # where A = sum_i p_i(log p_i - log q_i + 1).
+            reverse_gradient_terms = vp_source_topk_probs * (vp_source_topk_logps - target_topk_logps + 1.0)
+            reverse_gradient_terms = reverse_gradient_terms * active_mask
+            reverse_gradient_sum = reverse_gradient_terms.sum(dim=-1)
+            torch.distributed.all_reduce(
+                reverse_gradient_sum,
+                op=torch.distributed.ReduceOp.SUM,
+                group=get_tensor_model_parallel_group(),
+            )
 
         torch.distributed.all_reduce(
             per_token_kl_loss,
@@ -162,10 +188,18 @@ class _VocabParallelKLDivergence(torch.autograd.Function):
             group=get_tensor_model_parallel_group(),
         )
 
-        ctx.save_for_backward(vp_source_probs, target_topk_probs, target_topk_indices, active_mask, target_active_mass)
+        ctx.save_for_backward(
+            vp_source_probs,
+            target_topk_probs,
+            target_topk_indices,
+            active_mask,
+            target_active_mass,
+            reverse_gradient_terms,
+            reverse_gradient_sum,
+        )
+        ctx.mixed_kl_alpha = mixed_kl_alpha
 
         # For logging: mass of student probs that lands on the teacher's top-k indices.
-        vp_source_topk_probs = vp_source_topk_logps.exp() * topk_indices_in_vocab_mask  # (b, s, topk)
         per_token_topk_mass = torch.sum(vp_source_topk_probs, dim=-1)  # (b, s)
         torch.distributed.all_reduce(
             per_token_topk_mass,
@@ -225,8 +259,10 @@ class _VocabParallelKLDivergence(torch.autograd.Function):
         grad_overlap_token_advantage: torch.Tensor,
     ):
         """
-        Backprop for the per-token loss:
-            L = sum_{i in S} q_i * (log q_i - clamp(log p_i))
+        Backprop for the per-token forward KL or mixed KL loss:
+            forward = sum_{i in S} q_i * (log q_i - clamp(log p_i))
+            reverse = sum_{i in S} p_i * (clamp(log p_i) - log q_i)
+            mixed = alpha * forward + (1 - alpha) * reverse
 
         where:
           - S are the provided target top-k indices (global top-k, then masked per shard)
@@ -238,13 +274,26 @@ class _VocabParallelKLDivergence(torch.autograd.Function):
         (i.e., log p_i > log_prob_min_clamp when clamping is enabled).
         Define m_A = sum_{i in A} q_i (aggregated across TP ranks).
 
-        Then for any vocab index j on this shard (with p = softmax(logits)):
-            dL/dz_j = m_A * p_j - q_j * 1[j in A]
+        The reverse-KL gradient additionally accounts for the dependence of every
+        selected student probability on the full-vocabulary softmax normalizer.
         """
-        vp_source_probs, target_topk_probs, target_topk_indices, active_mask, target_active_mass = ctx.saved_tensors
+        (
+            vp_source_probs,
+            target_topk_probs,
+            target_topk_indices,
+            active_mask,
+            target_active_mass,
+            reverse_gradient_terms,
+            reverse_gradient_sum,
+        ) = ctx.saved_tensors
+        mixed_kl_alpha = ctx.mixed_kl_alpha
+        forward_weight = 1.0 if mixed_kl_alpha is None else mixed_kl_alpha
+        reverse_weight = 0.0 if mixed_kl_alpha is None else 1.0 - mixed_kl_alpha
 
         # Scale by m_A: grad starts as m_A * p_j for all j on this shard.
-        grad_input = vp_source_probs * target_active_mass.unsqueeze(-1)  # [b, s, vocab_shard]
+        grad_input = forward_weight * vp_source_probs * target_active_mass.unsqueeze(-1)
+        if reverse_weight:
+            grad_input -= reverse_weight * vp_source_probs * reverse_gradient_sum.unsqueeze(-1)
 
         topk = target_topk_indices.size(-1)
         grad_input_2d = grad_input.view(-1, grad_input.size(-1))
@@ -254,21 +303,25 @@ class _VocabParallelKLDivergence(torch.autograd.Function):
         # Subtract q_j for active entries (i.e., j in A), accumulating repeats via scatter_add_.
         # Index 0 is used as a dummy for top-k entries not on this shard (their q is zeroed by mask),
         # but index 0 may also be a real token index; scatter_add_ correctly accumulates duplicates.
-        sub = target_topk_probs_flat * active_mask.view(-1, topk).to(grad_input_2d.dtype)  # (b*s, topk)
-        grad_input_2d.scatter_add_(dim=1, index=target_topk_indices_flat, src=-sub)
+        forward_terms = target_topk_probs_flat * active_mask.view(-1, topk).to(grad_input_2d.dtype)
+        scatter_terms = -forward_weight * forward_terms
+        if reverse_weight:
+            scatter_terms += reverse_weight * reverse_gradient_terms.view(-1, topk)
+        grad_input_2d.scatter_add_(dim=1, index=target_topk_indices_flat, src=scatter_terms)
 
         grad_input.mul_(grad_loss.unsqueeze(dim=-1))
-        return grad_input, None, None, None
+        return grad_input, None, None, None, None
 
 
-def compute_forward_kl_topk(
+def _compute_topk_kl(
     student_logits: torch.Tensor,
     teacher_topk_log_probs: torch.Tensor,
     teacher_topk_ids: torch.Tensor,
     config: DistillationConfig,
     data_format: str,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute forward KL distillation loss using top-k log probabilities.
+    mixed_kl_alpha: float | None,
+) -> dict[str, torch.Tensor]:
+    """Compute forward or mixed KL using teacher top-k log probabilities.
 
     Args:
         student_logits: (bsz, seqlen/cp_size, vocab_size/tp_size).
@@ -300,6 +353,7 @@ def compute_forward_kl_topk(
             teacher_topk_log_probs_cp_split,
             teacher_topk_ids_cp_split,
             distillation_loss_config.log_prob_min_clamp,
+            mixed_kl_alpha,
         )
     )
 
@@ -310,3 +364,57 @@ def compute_forward_kl_topk(
         "overlap_count": overlap_count,
         "overlap_token_advantage": overlap_token_advantage,
     }
+
+
+def compute_forward_kl_topk(
+    student_logits: torch.Tensor,
+    teacher_topk_log_probs: torch.Tensor,
+    teacher_topk_ids: torch.Tensor,
+    config: DistillationConfig,
+    data_format: str,
+) -> dict[str, torch.Tensor]:
+    """Compute forward KL on the teacher top-k support."""
+    return _compute_topk_kl(
+        student_logits=student_logits,
+        teacher_topk_log_probs=teacher_topk_log_probs,
+        teacher_topk_ids=teacher_topk_ids,
+        config=config,
+        data_format=data_format,
+        mixed_kl_alpha=None,
+    )
+
+
+def compute_mixed_kl_topk(
+    student_logits: torch.Tensor,
+    teacher_topk_log_probs: torch.Tensor,
+    teacher_topk_ids: torch.Tensor,
+    config: DistillationConfig,
+    data_format: str,
+) -> dict[str, torch.Tensor]:
+    """Mix forward and reverse KL on the teacher top-k support."""
+    return _compute_topk_kl(
+        student_logits=student_logits,
+        teacher_topk_log_probs=teacher_topk_log_probs,
+        teacher_topk_ids=teacher_topk_ids,
+        config=config,
+        data_format=data_format,
+        mixed_kl_alpha=config.distillation_loss.mixed_kl_alpha,
+    )
+
+
+def compute_reverse_kl_topk(
+    student_logits: torch.Tensor,
+    teacher_topk_log_probs: torch.Tensor,
+    teacher_topk_ids: torch.Tensor,
+    config: DistillationConfig,
+    data_format: str,
+) -> dict[str, torch.Tensor]:
+    """Compute reverse KL on the teacher top-k support."""
+    return _compute_topk_kl(
+        student_logits=student_logits,
+        teacher_topk_log_probs=teacher_topk_log_probs,
+        teacher_topk_ids=teacher_topk_ids,
+        config=config,
+        data_format=data_format,
+        mixed_kl_alpha=0.0,
+    )

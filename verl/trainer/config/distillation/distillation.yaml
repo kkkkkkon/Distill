@@ -26,6 +26,9 @@ distillation_loss:
   # If distillation loss requires top-k logits, this is the value of k
   topk: 32
 
+  # Weight on forward KL for mixed_kl. Reverse KL receives (1 - mixed_kl_alpha).
+  mixed_kl_alpha: 0.5
+
   # Whether to include task rewards alongside distillation loss.
   use_task_rewards: true
 

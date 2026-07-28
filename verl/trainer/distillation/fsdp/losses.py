@@ -72,14 +72,15 @@ def kl_divergence(log_q: torch.Tensor, log_p: torch.Tensor) -> torch.Tensor:
     return kld.sum(dim=-1)
 
 
-def compute_forward_kl_topk(
+def _compute_topk_kl(
     student_logits: torch.Tensor,
     teacher_topk_log_probs: torch.Tensor,
     teacher_topk_ids: torch.Tensor,
     config: DistillationConfig,
     data_format: str,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute forward KL distillation loss using top-k log probabilities.
+    mixed_kl_alpha: float | None,
+) -> dict[str, torch.Tensor]:
+    """Compute forward or mixed KL using teacher top-k log probabilities.
 
     Args:
         student_logits: (bsz, seqlen/sp_size, vocab_size).
@@ -127,7 +128,12 @@ def compute_forward_kl_topk(
     if loss_config.log_prob_min_clamp is not None:
         student_topk_log_probs = student_topk_log_probs.clamp_min(loss_config.log_prob_min_clamp)
         teacher_topk_log_probs = teacher_topk_log_probs.clamp_min(loss_config.log_prob_min_clamp)
-    distillation_losses = kl_divergence(log_q=student_topk_log_probs, log_p=teacher_topk_log_probs)
+    forward_kl = kl_divergence(log_q=student_topk_log_probs, log_p=teacher_topk_log_probs)
+    if mixed_kl_alpha is None:
+        distillation_losses = forward_kl
+    else:
+        reverse_kl = kl_divergence(log_q=teacher_topk_log_probs, log_p=student_topk_log_probs)
+        distillation_losses = mixed_kl_alpha * forward_kl + (1.0 - mixed_kl_alpha) * reverse_kl
 
     # Diagnostics for tracking teacher/student top-k overlap in OPD, following
     # "Rethinking On-Policy Distillation of Large Language Models" (arXiv:2604.13016).
@@ -147,3 +153,57 @@ def compute_forward_kl_topk(
         "overlap_count": overlap_count,
         "overlap_token_advantage": overlap_token_advantage,
     }
+
+
+def compute_forward_kl_topk(
+    student_logits: torch.Tensor,
+    teacher_topk_log_probs: torch.Tensor,
+    teacher_topk_ids: torch.Tensor,
+    config: DistillationConfig,
+    data_format: str,
+) -> dict[str, torch.Tensor]:
+    """Compute forward KL on the teacher top-k support."""
+    return _compute_topk_kl(
+        student_logits=student_logits,
+        teacher_topk_log_probs=teacher_topk_log_probs,
+        teacher_topk_ids=teacher_topk_ids,
+        config=config,
+        data_format=data_format,
+        mixed_kl_alpha=None,
+    )
+
+
+def compute_mixed_kl_topk(
+    student_logits: torch.Tensor,
+    teacher_topk_log_probs: torch.Tensor,
+    teacher_topk_ids: torch.Tensor,
+    config: DistillationConfig,
+    data_format: str,
+) -> dict[str, torch.Tensor]:
+    """Mix forward and reverse KL on the teacher top-k support."""
+    return _compute_topk_kl(
+        student_logits=student_logits,
+        teacher_topk_log_probs=teacher_topk_log_probs,
+        teacher_topk_ids=teacher_topk_ids,
+        config=config,
+        data_format=data_format,
+        mixed_kl_alpha=config.distillation_loss.mixed_kl_alpha,
+    )
+
+
+def compute_reverse_kl_topk(
+    student_logits: torch.Tensor,
+    teacher_topk_log_probs: torch.Tensor,
+    teacher_topk_ids: torch.Tensor,
+    config: DistillationConfig,
+    data_format: str,
+) -> dict[str, torch.Tensor]:
+    """Compute reverse KL on the teacher top-k support."""
+    return _compute_topk_kl(
+        student_logits=student_logits,
+        teacher_topk_log_probs=teacher_topk_log_probs,
+        teacher_topk_ids=teacher_topk_ids,
+        config=config,
+        data_format=data_format,
+        mixed_kl_alpha=0.0,
+    )

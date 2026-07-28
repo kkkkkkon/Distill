@@ -22,7 +22,11 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from verl.trainer.distillation.fsdp.losses import compute_forward_kl_topk as compute_forward_kl_topk_ref
+from verl.trainer.distillation.fsdp.losses import compute_mixed_kl_topk as compute_mixed_kl_topk_ref
+from verl.trainer.distillation.fsdp.losses import compute_reverse_kl_topk as compute_reverse_kl_topk_ref
 from verl.trainer.distillation.megatron.losses import compute_forward_kl_topk as compute_forward_kl_topk_vp
+from verl.trainer.distillation.megatron.losses import compute_mixed_kl_topk as compute_mixed_kl_topk_vp
+from verl.trainer.distillation.megatron.losses import compute_reverse_kl_topk as compute_reverse_kl_topk_vp
 from verl.utils.distributed import destroy_global_process_group, initialize_global_process_group
 from verl.workers.config import DistillationConfig, DistillationLossConfig
 
@@ -142,12 +146,30 @@ class TestVocabParallelKLDivergence:
         self.cleanup()
         self.generate_hyper()
 
-        cfg = DistillationConfig(distillation_loss=DistillationLossConfig(log_prob_min_clamp=self.clamp))
-
         shard_start = self.local_rank * self.shard_size
         shard_end = shard_start + self.shard_size
 
         for i in range(iterations):
+            loss_mode = ("forward_kl_topk", "reverse_kl_topk", "mixed_kl")[i % 3]
+            cfg = DistillationConfig(
+                distillation_loss=DistillationLossConfig(
+                    loss_mode=loss_mode,
+                    log_prob_min_clamp=self.clamp,
+                    mixed_kl_alpha=0.5,
+                    use_policy_gradient=False,
+                )
+            )
+            compute_kl_vp = {
+                "forward_kl_topk": compute_forward_kl_topk_vp,
+                "reverse_kl_topk": compute_reverse_kl_topk_vp,
+                "mixed_kl": compute_mixed_kl_topk_vp,
+            }[loss_mode]
+            compute_kl_ref = {
+                "forward_kl_topk": compute_forward_kl_topk_ref,
+                "reverse_kl_topk": compute_reverse_kl_topk_ref,
+                "mixed_kl": compute_mixed_kl_topk_ref,
+            }[loss_mode]
+
             if self.local_rank == 0:
                 torch.manual_seed(42 + self.test_case_idx * 100 + i)
 
@@ -163,7 +185,7 @@ class TestVocabParallelKLDivergence:
 
             # VP implementation on sharded logits
             vp_logits = full_student_logits_thd[..., shard_start:shard_end].contiguous().detach().requires_grad_(True)
-            loss_out = compute_forward_kl_topk_vp(
+            loss_out = compute_kl_vp(
                 student_logits=vp_logits,
                 teacher_topk_log_probs=teacher_topk_logps,
                 teacher_topk_ids=teacher_topk_ids,
@@ -176,7 +198,7 @@ class TestVocabParallelKLDivergence:
 
             # Reference implementation on full logits
             full_ref = full_student_logits_thd.detach().clone().requires_grad_(True)
-            fsdp_loss_out = compute_forward_kl_topk_ref(
+            fsdp_loss_out = compute_kl_ref(
                 student_logits=full_ref,
                 teacher_topk_log_probs=teacher_topk_logps,
                 teacher_topk_ids=teacher_topk_ids,
@@ -205,7 +227,7 @@ class TestVocabParallelKLDivergence:
             vp_logits_bshd = (
                 full_student_logits_bshd_padded[..., shard_start:shard_end].contiguous().detach().requires_grad_(True)
             )
-            loss_out_bshd = compute_forward_kl_topk_vp(
+            loss_out_bshd = compute_kl_vp(
                 student_logits=vp_logits_bshd,
                 teacher_topk_log_probs=teacher_topk_logps,
                 teacher_topk_ids=teacher_topk_ids,

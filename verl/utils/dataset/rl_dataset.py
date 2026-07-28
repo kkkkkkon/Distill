@@ -27,6 +27,7 @@ from typing import Any, Optional
 import datasets
 import numpy as np
 import torch
+from jinja2 import Template
 from omegaconf import DictConfig, ListConfig
 from PIL import Image
 from torch.utils.data import Dataset
@@ -104,14 +105,37 @@ class RLHFDataset(Dataset):
         self.max_samples = max_samples
         self.config = config
 
+        format_prompt = config.get("format_prompt", None)
+        self.format_prompt = None
+        if format_prompt:
+            with open(os.path.expanduser(format_prompt), encoding="utf-8") as f:
+                self.format_prompt = f.read()
+
         self.cache_dir = os.path.expanduser(config.get("cache_dir", "~/.cache/verl/rlhf"))
         self.prompt_key = config.get("prompt_key", "prompt")
+        self.default_data_source = config.get("default_data_source", None)
+        self.ground_truth_key = config.get("ground_truth_key", None)
         self.image_key = config.get("image_key", "images")
         self.video_key = config.get("video_key", "videos")
         self.audio_key = config.get("audio_key", "audios")
         # Default to the processor's real patch_size to align with the rollout path.
         _default_patch_size = getattr(getattr(self.processor, "image_processor", None), "patch_size", 14)
         self.image_patch_size = config.get("image_patch_size") or _default_patch_size
+        self.image_min_pixels = config.get("image_min_pixels", None)
+        self.image_max_pixels = config.get("image_max_pixels", None)
+        if self.image_min_pixels is not None and self.image_min_pixels <= 0:
+            raise ValueError(f"image_min_pixels must be positive, got {self.image_min_pixels}.")
+        if self.image_max_pixels is not None and self.image_max_pixels <= 0:
+            raise ValueError(f"image_max_pixels must be positive, got {self.image_max_pixels}.")
+        if (
+            self.image_min_pixels is not None
+            and self.image_max_pixels is not None
+            and self.image_min_pixels > self.image_max_pixels
+        ):
+            raise ValueError(
+                f"image_min_pixels ({self.image_min_pixels}) must not exceed "
+                f"image_max_pixels ({self.image_max_pixels})."
+            )
         self.max_prompt_length = config.get("max_prompt_length", 1024)
         self.return_raw_chat = config.get("return_raw_chat", False)
         self.return_full_prompt = config.get("return_full_prompt", False)
@@ -296,6 +320,21 @@ class RLHFDataset(Dataset):
     def __len__(self):
         return len(self.dataframe)
 
+    def _ensure_reward_fields(self, row_dict: dict) -> None:
+        """Populate verl reward fields from a raw dataset when explicitly configured."""
+        if row_dict.get("data_source") is None and self.default_data_source is not None:
+            row_dict["data_source"] = self.default_data_source
+
+        if row_dict.get("reward_model") is None and self.ground_truth_key is not None:
+            if self.ground_truth_key not in row_dict:
+                raise KeyError(
+                    f"Configured ground_truth_key {self.ground_truth_key!r} is missing from the dataset row."
+                )
+            row_dict["reward_model"] = {
+                "style": "rule",
+                "ground_truth": row_dict[self.ground_truth_key],
+            }
+
     def _build_messages(self, example: dict, key: str):
         """Replace multimodal placeholders in messages with structured content.
 
@@ -310,7 +349,13 @@ class RLHFDataset(Dataset):
         Returns:
             messages: List of messages with replaced placeholder.
         """
-        messages: list = example[key]
+        messages = example[key]
+        if isinstance(messages, str):
+            prompt_str = messages
+            if self.format_prompt:
+                format_prompt = Template(self.format_prompt.strip())
+                prompt_str = format_prompt.render(content=prompt_str)
+            messages = [{"role": "user", "content": prompt_str}]
         # When concatenating multimodal datasets, get will return None for samples without a modality column.
         images = example.get(self.image_key, None) or []
         videos = example.get(self.video_key, None) or []
@@ -335,17 +380,23 @@ class RLHFDataset(Dataset):
                     image = images[image_offset]
                     if isinstance(image, Image.Image):
                         image = image.convert("RGB")
-                        content_list.append({"type": "image", "image": image})
+                        image_content = {"type": "image", "image": image}
                     elif isinstance(image, dict):
+                        image = dict(image)
                         if "bytes" in image:
                             image["image"] = Image.open(BytesIO(image["bytes"]))
-                        content_list.append({"type": "image", **image})
+                        image_content = {"type": "image", **image}
                     elif isinstance(image, str | os.PathLike):
-                        content_list.append({"type": "image", "image": os.fspath(image)})
+                        image_content = {"type": "image", "image": os.fspath(image)}
                     else:
                         raise TypeError(
                             f"image must be dict, PIL.Image, or path-like, unsupported image type: {type(image)}"
                         )
+                    if self.image_min_pixels is not None:
+                        image_content["min_pixels"] = self.image_min_pixels
+                    if self.image_max_pixels is not None:
+                        image_content["max_pixels"] = self.image_max_pixels
+                    content_list.append(image_content)
                     image_offset += 1
                 elif segment == "<video>":
                     assert video_offset < len(videos), f"video_offset {video_offset} >= len(videos) {len(videos)}"
@@ -386,6 +437,7 @@ class RLHFDataset(Dataset):
     def __getitem__(self, item):
         """For rollout, apply_chat_template has been moved to AgentLoop, so we only return raw_prompt here."""
         row_dict: dict = self.dataframe[item]
+        self._ensure_reward_fields(row_dict)
         row_dict["raw_prompt"] = self._build_messages(row_dict, key=self.prompt_key)
 
         row_dict.pop(self.image_key, None)

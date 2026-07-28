@@ -26,6 +26,15 @@ val_max_samples: -1
 # The field in the dataset where the prompt is located. Default is 'prompt'.
 prompt_key: prompt
 
+# Optional Jinja template file used to format string prompts before building chat messages.
+format_prompt: null
+
+# Optional fallback data source for raw datasets that do not provide verl reward fields.
+default_data_source: null
+
+# Optional raw-dataset field to wrap as reward_model.ground_truth.
+ground_truth_key: null
+
 # The field used to select the reward function (if using different ones per example).
 reward_fn_key: data_source
 
@@ -75,6 +84,12 @@ dataloader_num_workers: 8
 
 # image patch size
 image_patch_size: 14
+
+# Minimum number of pixels used when resizing each input image. Null uses the vision utility default.
+image_min_pixels: null
+
+# Maximum number of pixels used when resizing each input image. Null uses the vision utility default.
+image_max_pixels: null
 
 # Whether to shuffle the validation set.
 validation_shuffle: False

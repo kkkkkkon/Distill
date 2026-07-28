@@ -30,10 +30,15 @@ from verl.utils.dataset.rl_dataset import RLHFDataset, collate_fn
 def _mock_rlhf_dataset():
     dataset = RLHFDataset.__new__(RLHFDataset)
     dataset.prompt_key = "prompt"
+    dataset.default_data_source = None
+    dataset.ground_truth_key = None
     dataset.image_key = "images"
     dataset.video_key = "videos"
     dataset.audio_key = "audios"
     dataset.processor = object()
+    dataset.format_prompt = None
+    dataset.image_min_pixels = None
+    dataset.image_max_pixels = None
     return dataset
 
 
@@ -106,6 +111,78 @@ def test_build_messages_accepts_image_path():
         {"type": "text", "text": "Describe "},
         {"type": "image", "image": image_path},
     ]
+
+
+def test_build_messages_applies_image_pixel_limits():
+    dataset = _mock_rlhf_dataset()
+    dataset.image_min_pixels = 200704
+    dataset.image_max_pixels = 1003520
+    image_path = "file:///tmp/image.jpg"
+    example = {
+        "prompt": [{"role": "user", "content": "Describe <image>"}],
+        "images": [image_path],
+    }
+
+    messages = dataset._build_messages(example, key=dataset.prompt_key)
+
+    assert messages[0]["content"] == [
+        {"type": "text", "text": "Describe "},
+        {
+            "type": "image",
+            "image": image_path,
+            "min_pixels": 200704,
+            "max_pixels": 1003520,
+        },
+    ]
+
+
+def test_build_messages_accepts_string_prompt():
+    dataset = _mock_rlhf_dataset()
+    dataset.format_prompt = "{{ content | trim }}\n\nAnswer carefully."
+    image_path = "file:///tmp/image.jpg"
+    example = {
+        "prompt": "  <image>Describe the image  ",
+        "images": [image_path],
+    }
+
+    messages = dataset._build_messages(example, key=dataset.prompt_key)
+
+    assert messages == [
+        {
+            "role": "user",
+            "content": [
+                {"type": "image", "image": image_path},
+                {"type": "text", "text": "Describe the image\n\nAnswer carefully."},
+            ],
+        }
+    ]
+
+
+def test_init_reads_format_prompt(tmp_path, monkeypatch):
+    template_path = tmp_path / "math.jinja"
+    template_path.write_text("{{ content | trim }}", encoding="utf-8")
+    monkeypatch.setattr(RLHFDataset, "_download", lambda self: None)
+    monkeypatch.setattr(RLHFDataset, "_read_files_and_tokenize", lambda self: None)
+
+    dataset = RLHFDataset(
+        data_files="unused.parquet",
+        tokenizer=None,
+        config=OmegaConf.create({"format_prompt": str(template_path)}),
+    )
+
+    assert dataset.format_prompt == "{{ content | trim }}"
+
+
+def test_ensure_reward_fields_maps_raw_ground_truth():
+    dataset = _mock_rlhf_dataset()
+    dataset.default_data_source = "PAPOGalaxy/PAPO_ViRL39K_train"
+    dataset.ground_truth_key = "answer"
+    row = {"problem": "How many?", "answer": "4"}
+
+    dataset._ensure_reward_fields(row)
+
+    assert row["data_source"] == "PAPOGalaxy/PAPO_ViRL39K_train"
+    assert row["reward_model"] == {"style": "rule", "ground_truth": "4"}
 
 
 @pytest.mark.parametrize(

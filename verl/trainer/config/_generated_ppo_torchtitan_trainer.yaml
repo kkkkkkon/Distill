@@ -439,6 +439,9 @@ data:
   train_max_samples: -1
   val_max_samples: -1
   prompt_key: prompt
+  format_prompt: null
+  default_data_source: null
+  ground_truth_key: null
   reward_fn_key: data_source
   max_prompt_length: 512
   max_response_length: 512
@@ -456,6 +459,8 @@ data:
   seed: null
   dataloader_num_workers: 8
   image_patch_size: 14
+  image_min_pixels: null
+  image_max_pixels: null
   validation_shuffle: false
   filter_overlong_prompts: false
   filter_overlong_prompts_workers: 1
@@ -781,6 +786,7 @@ distillation:
     _target_: verl.workers.config.DistillationLossConfig
     loss_mode: k3
     topk: 32
+    mixed_kl_alpha: 0.5
     use_task_rewards: true
     distillation_loss_coef: 1.0
     loss_max_clamp: null

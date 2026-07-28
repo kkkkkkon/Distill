@@ -19,6 +19,8 @@ the single-teacher scripts. The MOPD script exposes per-teacher overrides.
 - `distillation.enabled=True`
 - `distillation.teacher_models.teacher_model.model_path=<HF path>` (single-teacher)
 - `+distillation.teacher_models.<name>.{key,model_path,num_replicas,inference.*}` (multi-teacher)
-- `distillation.distillation_loss.loss_mode={k1, k3, forward_kl_topk, ...}`
+- `distillation.distillation_loss.loss_mode=reverse_kl` uses the sampled-token reverse-KL estimator with policy gradient
+- `distillation.distillation_loss.loss_mode={k3, forward_kl_topk, reverse_kl_topk, mixed_kl, ...}` selects distributional losses; they support direct backprop or detached policy-gradient advantages
+- `distillation.distillation_loss.mixed_kl_alpha=0.5` weights forward KL; reverse KL receives `0.5`
 - `distillation.distillation_loss.use_policy_gradient=True|False`
 - `distillation.distillation_loss.topk=64`
