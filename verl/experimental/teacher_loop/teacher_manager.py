@@ -171,10 +171,11 @@ class AsyncTeacherLLMServerManager:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute teacher scores for a single unpadded student sequence.
 
-        In Visual Delta mode the second return value is the sampled-token
-        ``full_logprob - masked_logprob`` delta. Reusing the existing teacher
-        log-probability tensor path keeps the actor and trainer data flow
-        unchanged.
+        For standalone Visual Delta, the second return value is the sampled-token
+        ``full_logprob - masked_logprob`` delta. When Visual Delta augments a
+        reverse-KL objective, the delta is packed into the final column after
+        the ordinary teacher scores. Reusing the teacher score tensor keeps the
+        actor and trainer data flow unchanged.
         """
         multi_modal_data = multi_modal_data or {}
         teacher_key = self._resolve_teacher_key(routing_key)
@@ -182,11 +183,13 @@ class AsyncTeacherLLMServerManager:
         client = self.teacher_client[teacher_key]
         sampling_params = _get_teacher_sampling_params(teacher_model_config, self.distillation_loss_config)
 
-        async def score(modal_data: dict[str, Any]) -> tuple[torch.Tensor, torch.Tensor]:
+        async def score(
+            modal_data: dict[str, Any], request_sampling_params: Optional[dict[str, Any]] = None
+        ) -> tuple[torch.Tensor, torch.Tensor]:
             teacher_output = await client.generate(
                 request_id=uuid4().hex,
                 prompt_ids=sequence_ids,
-                sampling_params=sampling_params,
+                sampling_params=request_sampling_params or sampling_params,
                 image_data=modal_data.get("images"),
                 video_data=modal_data.get("videos"),
                 audio_data=modal_data.get("audios"),
@@ -208,6 +211,34 @@ class AsyncTeacherLLMServerManager:
         masked_modal_data = dict(multi_modal_data)
         masked_modal_data["images"] = _mask_visual_patches(images, self.visual_delta_config)
 
+        loss_mode = self.distillation_loss_config.loss_mode
+        if loss_mode == "reverse_kl_topk":
+            # The top-k response intentionally discards the sampled token when
+            # it falls outside the teacher's top-k. Request sampled-token
+            # scores separately so Visual Delta remains exact.
+            sampled_token_params = dict(sampling_params)
+            sampled_token_params["prompt_logprobs"] = 0
+            full_topk_result, full_result, masked_result = await asyncio.gather(
+                score(multi_modal_data),
+                score(multi_modal_data, sampled_token_params),
+                score(masked_modal_data, sampled_token_params),
+            )
+            full_topk_ids, full_topk_logprobs = full_topk_result
+            full_ids, full_logprobs = full_result
+            masked_ids, masked_logprobs = masked_result
+            if not torch.equal(full_ids, masked_ids):
+                raise RuntimeError("Full and masked teacher passes returned different sampled token ids.")
+            if full_logprobs.shape != masked_logprobs.shape:
+                raise RuntimeError(
+                    "Full and masked teacher passes returned different sampled-token log-probability shapes: "
+                    f"{full_logprobs.shape} != {masked_logprobs.shape}."
+                )
+            visual_delta = full_logprobs - masked_logprobs
+            return (
+                torch.cat((full_topk_ids, full_ids), dim=-1),
+                torch.cat((full_topk_logprobs, visual_delta), dim=-1),
+            )
+
         (full_ids, full_logprobs), (masked_ids, masked_logprobs) = await asyncio.gather(
             score(multi_modal_data), score(masked_modal_data)
         )
@@ -218,4 +249,9 @@ class AsyncTeacherLLMServerManager:
                 "Full and masked teacher passes returned different log-probability shapes: "
                 f"{full_logprobs.shape} != {masked_logprobs.shape}."
             )
-        return full_ids, full_logprobs - masked_logprobs
+        visual_delta = full_logprobs - masked_logprobs
+        if loss_mode == "reverse_kl":
+            # Column 0 is the ordinary full-image teacher log-probability;
+            # column 1 is the independently-scaled Visual Delta reward.
+            return torch.cat((full_ids, full_ids), dim=-1), torch.cat((full_logprobs, visual_delta), dim=-1)
+        return full_ids, visual_delta

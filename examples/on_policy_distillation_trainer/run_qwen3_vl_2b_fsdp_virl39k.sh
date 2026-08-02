@@ -3,43 +3,45 @@
 
 set -xeuo pipefail
 
-export CUDA_VISIBLE_DEVICES=4,5,6,7
+export CUDA_VISIBLE_DEVICES=0,1,3,5,6,7
 
 # ---- user-adjustable ----
 STUDENT_MODEL=${STUDENT_MODEL:-Qwen/Qwen3-VL-2B-Instruct}
 TEACHER_MODEL=${TEACHER_MODEL:-Qwen/Qwen3-VL-8B-Instruct}
 
 NNODES=${NNODES:-1}
-NGPUS_PER_NODE=${NGPUS_PER_NODE:-2}
+NGPUS_PER_NODE=${NGPUS_PER_NODE:-4}
 TEACHER_WORLD_SIZE=${TEACHER_WORLD_SIZE:-2}
 
-distillation_loss_mode=${DISTILLATION_LOSS_MODE:-mixed_kl}
+# Use reverse KL on the teacher top-k support as the policy-gradient advantage.
+distillation_loss_mode=${DISTILLATION_LOSS_MODE:-reverse_kl_topk}
 mixed_kl_alpha=${MIXED_KL_ALPHA:-0.5}
 use_policy_gradient=${USE_POLICY_GRADIENT:-false}
-distillation_topk=${DISTILLATION_TOPK:-64}
+distillation_topk=${DISTILLATION_TOPK:-32}
 
 train_batch_size=${TRAIN_BATCH_SIZE:-128}
 ppo_mini_batch_size=${PPO_MINI_BATCH_SIZE:-128}
 max_prompt_length=${MAX_PROMPT_LENGTH:-4096}
-max_response_length=${MAX_RESPONSE_LENGTH:-4096}
+max_response_length=${MAX_RESPONSE_LENGTH:-8192}
 ppo_max_token_len_per_gpu=${PPO_MAX_TOKEN_LEN_PER_GPU:-24576}
 IMAGE_MIN_PIXELS=${IMAGE_MIN_PIXELS:-200704}
 IMAGE_MAX_PIXELS=${IMAGE_MAX_PIXELS:-1003520}
 
 actor_lr=${ACTOR_LR:-1e-6}
 
-rollout_tp=${ROLLOUT_TP:-2}
+rollout_tp=${ROLLOUT_TP:-1}
 rollout_gpu_mem_util=${ROLLOUT_GPU_MEM_UTIL:-0.8}
-teacher_tp=${TEACHER_TP:-2}
+teacher_tp=${TEACHER_TP:-1}
 teacher_gpu_mem_util=${TEACHER_GPU_MEM_UTIL:-0.8}
 
-total_epochs=${TOTAL_EPOCHS:-2}
+total_epochs=${TOTAL_EPOCHS:-1}
 save_freq=${SAVE_FREQ:-10}
 max_actor_ckpt_to_keep=${MAX_ACTOR_CKPT_TO_KEEP:-1}
 test_freq=${TEST_FREQ:-10}
 
 project_name=${PROJECT_NAME:-verl_distill_virl39k}
-experiment_name=${EXPERIMENT_NAME:-qwen3_vl_2b_from_qwen3_vl_fsdp}
+policy_gradient_tag="pg${use_policy_gradient^}"
+experiment_name=${EXPERIMENT_NAME:-qwen3_vl_2b_from_qwen3_vl_fsdp_b${train_batch_size}_res${max_response_length}_ep${total_epochs}_${policy_gradient_tag}_${distillation_loss_mode}}
 # ---- end user-adjustable ----
 
 train_file=${TRAIN_FILE:-dataset/PAPOGalaxy/PAPO_ViRL39K_train/data/train.parquet}
@@ -97,7 +99,7 @@ ROLLOUT=(
 
 TRAINER=(
     trainer.balance_batch=True
-    trainer.logger='["console","wandb"]'
+    trainer.logger='["console","swanlab"]'
     trainer.project_name=${project_name}
     trainer.experiment_name=${experiment_name}
     trainer.n_gpus_per_node=${NGPUS_PER_NODE}

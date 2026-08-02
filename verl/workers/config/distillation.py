@@ -326,12 +326,15 @@ class DistillationConfig(BaseConfig):
         if not self.enabled:
             return
 
-        visual_delta_loss = self.distillation_loss.loss_mode == "visual_delta"
-        if self.visual_delta.enabled != visual_delta_loss:
+        loss_mode = self.distillation_loss.loss_mode
+        visual_delta_supported_modes = {"visual_delta", "reverse_kl", "reverse_kl_topk"}
+        if loss_mode == "visual_delta" and not self.visual_delta.enabled:
+            raise ValueError("loss_mode=visual_delta requires distillation.visual_delta.enabled=True.")
+        if self.visual_delta.enabled and loss_mode not in visual_delta_supported_modes:
             raise ValueError(
-                "Visual Delta must be enabled consistently: set both "
-                "distillation.visual_delta.enabled=True and "
-                "distillation.distillation_loss.loss_mode=visual_delta."
+                "Visual Delta can only be used alone (loss_mode=visual_delta) or added to "
+                "loss_mode=reverse_kl/reverse_kl_topk, "
+                f"but got loss_mode={loss_mode}."
             )
         if self.visual_delta.enabled and not self.distillation_loss.use_policy_gradient:
             raise ValueError("Visual Delta requires distillation.distillation_loss.use_policy_gradient=True.")

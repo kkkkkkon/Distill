@@ -58,8 +58,9 @@ distillation_loss:
   clip_ratio_high: 0.2
 
 
-# Counterfactual visual-delta reward. This is opt-in and only valid together
-# with distillation_loss.loss_mode=visual_delta and use_policy_gradient=true.
+# Counterfactual visual-delta reward. This is opt-in and requires policy
+# gradient. It can be used alone with loss_mode=visual_delta or added to
+# loss_mode=reverse_kl/reverse_kl_topk.
 visual_delta:
   _target_: verl.workers.config.VisualDeltaConfig
 

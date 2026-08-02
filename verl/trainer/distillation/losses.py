@@ -157,10 +157,19 @@ def compute_topk_loss(
         case _:
             raise NotImplementedError(f"Unsupported strategy: {config.strategy=}")
 
+    topk = distillation_config.distillation_loss.topk
+    assert topk is not None
+    teacher_topk_log_probs = data["teacher_logprobs"]
+    teacher_topk_ids = data["teacher_ids"]
+    if distillation_config.visual_delta.enabled:
+        # Visual Delta is packed in one trailing column when it augments a
+        # top-k objective. It must not enter the distributional KL itself.
+        teacher_topk_log_probs = teacher_topk_log_probs[..., :topk]
+        teacher_topk_ids = teacher_topk_ids[..., :topk]
     outputs = distillation_loss_fn(
         student_logits=student_logits,
-        teacher_topk_log_probs=data["teacher_logprobs"],
-        teacher_topk_ids=data["teacher_ids"],
+        teacher_topk_log_probs=teacher_topk_log_probs,
+        teacher_topk_ids=teacher_topk_ids,
         config=distillation_config,
         data_format=data_format,
     )
@@ -370,7 +379,47 @@ def compute_forward_kl_topk(
     # Due to use of top-k, student and teacher distributions don't sum to 1 -> divergences can be negative.
     distillation_losses = distillation_losses.clamp_min(0.0)
 
+    visual_delta_config = getattr(distillation_config, "visual_delta", None)
+    if visual_delta_config is not None and visual_delta_config.enabled:
+        # Config validation restricts this additive path to reverse_kl_topk.
+        assert distillation_config.distillation_loss.loss_mode == "reverse_kl_topk"
+        teacher_scores = no_padding_2_padding(data["teacher_logprobs"], data)
+        topk = distillation_config.distillation_loss.topk
+        assert topk is not None and teacher_scores.shape[-1] == topk + 1
+        visual_delta = teacher_scores[..., topk]
+        scaled_visual_delta, visual_delta_metrics = _scale_visual_delta(
+            visual_delta, response_mask_bool, visual_delta_config.reward_scale
+        )
+        reverse_kl_losses = distillation_losses
+        distillation_losses = reverse_kl_losses - scaled_visual_delta
+        distillation_metrics.update(visual_delta_metrics)
+        distillation_metrics["distillation/reverse_kl_topk_loss_mean"] = Metric(
+            AggregationType.MEAN, reverse_kl_losses[response_mask_bool].mean()
+        )
+        distillation_metrics["distillation/combined_advantage_mean"] = Metric(
+            AggregationType.MEAN, (-distillation_losses[response_mask_bool]).mean()
+        )
+
     return distillation_losses, distillation_metrics
+
+
+def _scale_visual_delta(
+    visual_delta: torch.Tensor, response_mask_bool: torch.Tensor, reward_scale: float
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Scale Visual Delta and collect metrics shared by standalone/additive modes."""
+    assert visual_delta.shape == response_mask_bool.shape
+    scaled_visual_delta = visual_delta * reward_scale
+    valid_delta = visual_delta[response_mask_bool]
+    valid_scaled_delta = scaled_visual_delta[response_mask_bool]
+    metrics = {
+        "distillation/visual_delta_mean": Metric(AggregationType.MEAN, valid_delta.mean()),
+        "distillation/visual_delta_abs_mean": Metric(AggregationType.MEAN, valid_delta.abs().mean()),
+        "distillation/visual_delta_scaled_mean": Metric(AggregationType.MEAN, valid_scaled_delta.mean()),
+        "distillation/visual_delta_scaled_abs_mean": Metric(AggregationType.MEAN, valid_scaled_delta.abs().mean()),
+        "distillation/visual_delta_reward_scale": reward_scale,
+        "distillation/visual_delta_positive_fraction": Metric(AggregationType.MEAN, (valid_delta > 0).float().mean()),
+    }
+    return scaled_visual_delta, metrics
 
 
 @register_distillation_loss(DistillationLossSettings(names=["visual_delta"], use_estimator=True))  # type: ignore[arg-type]
@@ -394,20 +443,8 @@ def compute_visual_delta_loss(
         response_mask_bool = data["response_mask"].bool().to_padded_tensor(False)
     else:
         response_mask_bool = data["response_mask"].bool()
-    assert visual_delta.shape == response_mask_bool.shape
-
     reward_scale = distillation_config.visual_delta.reward_scale
-    scaled_visual_delta = visual_delta * reward_scale
-    valid_delta = visual_delta[response_mask_bool]
-    valid_scaled_delta = scaled_visual_delta[response_mask_bool]
-    metrics = {
-        "distillation/visual_delta_mean": Metric(AggregationType.MEAN, valid_delta.mean()),
-        "distillation/visual_delta_abs_mean": Metric(AggregationType.MEAN, valid_delta.abs().mean()),
-        "distillation/visual_delta_scaled_mean": Metric(AggregationType.MEAN, valid_scaled_delta.mean()),
-        "distillation/visual_delta_scaled_abs_mean": Metric(AggregationType.MEAN, valid_scaled_delta.abs().mean()),
-        "distillation/visual_delta_reward_scale": reward_scale,
-        "distillation/visual_delta_positive_fraction": Metric(AggregationType.MEAN, (valid_delta > 0).float().mean()),
-    }
+    scaled_visual_delta, metrics = _scale_visual_delta(visual_delta, response_mask_bool, reward_scale)
     return -scaled_visual_delta, metrics
 
 
@@ -434,14 +471,20 @@ def compute_distillation_loss_reverse_kl_estimator(
     - distillation_metrics: Dictionary of metrics.
     """
     student_log_probs = no_padding_2_padding(model_output["log_probs"], data)
-    teacher_log_probs = no_padding_2_padding(data["teacher_logprobs"], data).squeeze(-1)
+    teacher_scores = no_padding_2_padding(data["teacher_logprobs"], data)
+    loss_config: DistillationLossConfig = distillation_config.distillation_loss
     if data["response_mask"].is_nested:
         response_mask_bool = data["response_mask"].bool().to_padded_tensor(False)
     else:
         response_mask_bool = data["response_mask"].bool()
+    if distillation_config.visual_delta.enabled:
+        assert loss_config.loss_mode == "reverse_kl" and teacher_scores.shape[-1] == 2
+        teacher_log_probs = teacher_scores[..., 0]
+        visual_delta = teacher_scores[..., 1]
+    else:
+        teacher_log_probs = teacher_scores.squeeze(-1)
     assert teacher_log_probs.shape == student_log_probs.shape == response_mask_bool.shape
 
-    loss_config: DistillationLossConfig = distillation_config.distillation_loss
     estimator = "k1" if loss_config.loss_mode == "reverse_kl" else loss_config.loss_mode
     distillation_losses = kl_penalty(
         logprob=student_log_probs,
@@ -452,4 +495,17 @@ def compute_distillation_loss_reverse_kl_estimator(
     metrics = {
         "distillation/abs_loss": Metric(AggregationType.MEAN, distillation_losses[response_mask_bool].abs().mean()),
     }
+    if distillation_config.visual_delta.enabled:
+        scaled_visual_delta, visual_delta_metrics = _scale_visual_delta(
+            visual_delta, response_mask_bool, distillation_config.visual_delta.reward_scale
+        )
+        reverse_kl_losses = distillation_losses
+        distillation_losses = reverse_kl_losses - scaled_visual_delta
+        metrics.update(visual_delta_metrics)
+        metrics["distillation/reverse_kl_loss_mean"] = Metric(
+            AggregationType.MEAN, reverse_kl_losses[response_mask_bool].mean()
+        )
+        metrics["distillation/combined_advantage_mean"] = Metric(
+            AggregationType.MEAN, (-distillation_losses[response_mask_bool]).mean()
+        )
     return distillation_losses, metrics
