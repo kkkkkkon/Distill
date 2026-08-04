@@ -38,7 +38,7 @@ from verl.protocol import pad_dataproto_to_divisor, unpad_dataproto
 from verl.single_controller.ray import RayClassWithInitArgs, RayWorkerGroup, ResourcePoolManager
 from verl.single_controller.ray.base import create_colocated_worker_cls
 from verl.trainer.config import AlgoConfig
-from verl.trainer.distillation.losses import is_distillation_enabled
+from verl.trainer.distillation.losses import is_distillation_enabled, is_distillation_only
 from verl.trainer.ppo import core_algos
 from verl.trainer.ppo.core_algos import AdvantageEstimator, agg_loss
 from verl.trainer.ppo.metric_utils import (
@@ -1304,14 +1304,9 @@ class RayPPOTrainer:
             if is_distillation_enabled(self.config.get("distillation"))
             else False
         )
-        distillation_only = False  # distillation_only flag means we can skip policy loss and reduce mem footprint
-        if is_distillation_enabled(self.config.get("distillation")):
-            distillation_loss_cfg = self.distillation_config.distillation_loss
-            distillation_only = (
-                distillation_use_topk
-                and not distillation_loss_cfg.use_task_rewards
-                and not distillation_loss_cfg.use_policy_gradient
-            )
+        # Visual Delta corrects the teacher distribution inside supervised
+        # top-k KL, so current-policy sampled-token log probabilities can be omitted.
+        distillation_only = is_distillation_only(self.distillation_config)
         ppo_mini_batch_size = self.config.actor_rollout_ref.actor.ppo_mini_batch_size
         ppo_mini_batch_size = ppo_mini_batch_size * self.config.actor_rollout_ref.rollout.n
         ppo_epochs = self.config.actor_rollout_ref.actor.ppo_epochs

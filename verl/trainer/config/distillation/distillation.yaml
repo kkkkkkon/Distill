@@ -58,17 +58,16 @@ distillation_loss:
   clip_ratio_high: 0.2
 
 
-# Counterfactual visual-delta reward. This is opt-in and requires policy
-# gradient. It can be used alone with loss_mode=visual_delta or added to
-# loss_mode=reverse_kl/reverse_kl_topk.
+# Counterfactual visual delta. With reverse_kl_topk it corrects the teacher
+# top-k distribution directly; sampled-token modes use it as a reward.
 visual_delta:
   _target_: verl.workers.config.VisualDeltaConfig
 
   # Score each student trajectory under both the full and patch-masked image.
   enabled: false
 
-  # Multiply the full-minus-masked log-probability delta by this value before
-  # using it as the policy-gradient advantage. Lower values weaken its effect.
+  # Top-k correction strength, or sampled-token reward multiplier. Lower
+  # values weaken the Visual Delta effect.
   reward_scale: 1.0
 
   # Fraction of visual patches replaced in the counterfactual image.

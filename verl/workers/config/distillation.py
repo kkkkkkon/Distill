@@ -59,7 +59,8 @@ class DistillationLossConfig(BaseConfig):
         loss_mode=reverse_kl (an alias for the sampled-token k1 estimator).
         Otherwise, distillation loss is directly backpropagated as a supervised loss,
         as in https://arxiv.org/abs/2306.13649. Recommended to use loss_mode=k3, forward_kl_topk,
-        reverse_kl_topk, or mixed_kl.
+        reverse_kl_topk, or mixed_kl. When Visual Delta augments reverse_kl_topk,
+        the teacher top-k distribution is corrected before this supervised loss is computed.
     policy_loss_mode (str):
         Name of the policy loss to use when use_policy_gradient is true.
     clip_ratio (float):
@@ -186,7 +187,12 @@ class DistillationTeacherModelConfig(BaseConfig):
         if self.num_replicas is None:
             raise ValueError("num_replicas must be specified for distillation teacher model config.")
 
-    def validate_and_prepare_for_distillation(self, use_topk: bool, topk: Optional[int]) -> None:
+    def validate_and_prepare_for_distillation(
+        self,
+        use_topk: bool,
+        topk: Optional[int],
+        require_targeted_logprobs: bool = False,
+    ) -> None:
         # Prompt + Response from student are fed into teacher as context
         max_model_len = self.inference.max_model_len
         student_prompt_length = self.inference.prompt_length
@@ -200,9 +206,18 @@ class DistillationTeacherModelConfig(BaseConfig):
             )
         self.inference.prompt_length = self.inference.prompt_length + self.inference.response_length
         self.inference.response_length = 1
-        self._validate_topk_logprobs(use_topk=use_topk, topk=topk)
+        self._validate_topk_logprobs(
+            use_topk=use_topk,
+            topk=topk,
+            require_targeted_logprobs=require_targeted_logprobs,
+        )
 
-    def _validate_topk_logprobs(self, use_topk: bool, topk: Optional[int]) -> None:
+    def _validate_topk_logprobs(
+        self,
+        use_topk: bool,
+        topk: Optional[int],
+        require_targeted_logprobs: bool = False,
+    ) -> None:
         if not use_topk:
             return
         if topk is None:
@@ -217,13 +232,18 @@ class DistillationTeacherModelConfig(BaseConfig):
                 if max_logprobs is None:
                     vllm_engine_kwargs["max_logprobs"] = topk
                     max_logprobs = topk
-                if max_logprobs < topk:
+                if max_logprobs != -1 and max_logprobs < topk:
                     raise ValueError(
                         f"VLLM max_logprobs ({max_logprobs}) must be >= distillation_loss topk "
                         f"({topk}) to enable distillation loss computation."
                     )
                 engine_kwargs["vllm"] = vllm_engine_kwargs
             case "sglang":
+                if require_targeted_logprobs:
+                    raise NotImplementedError(
+                        "Exact top-k Visual Delta currently requires the vLLM teacher backend for "
+                        "per-position targeted prompt log-probabilities."
+                    )
                 # SGLang's top_logprobs_num is a per-request parameter, so there is no
                 # engine-boot cap to align (unlike vLLM's max_logprobs). The async
                 # server translates sampling_params["prompt_logprobs"] into
@@ -237,16 +257,18 @@ class DistillationTeacherModelConfig(BaseConfig):
 
 @dataclass
 class VisualDeltaConfig(BaseConfig):
-    """Counterfactual visual-delta reward configuration.
+    """Counterfactual visual-delta configuration.
 
     When enabled, the teacher scores each student trajectory twice: once with
-    the original image and once with a patch-masked copy.  The sampled-token
-    reward is ``log p_teacher(token | full) - log p_teacher(token | masked)``.
+    the original image and once with a patch-masked copy. For reverse-KL-top-k,
+    deltas are aligned to the full-image teacher top-k token IDs and used to
+    correct that same distribution before computing KL. Sampled-token modes
+    retain their token-level reward behavior.
 
     Attributes:
         enabled: Enable visual-delta teacher scoring.
-        reward_scale: Multiplier applied to the visual delta before it is used
-            as the policy-gradient advantage.
+        reward_scale: Strength of the top-k distribution correction, or the
+            sampled-token reward multiplier in sampled-token modes.
         mask_ratio: Fraction of image patches to replace.
         patch_size: Patch edge length in input-image pixels.
         mask_fill_value: RGB value used for replaced patches.
@@ -336,15 +358,24 @@ class DistillationConfig(BaseConfig):
                 "loss_mode=reverse_kl/reverse_kl_topk, "
                 f"but got loss_mode={loss_mode}."
             )
-        if self.visual_delta.enabled and not self.distillation_loss.use_policy_gradient:
-            raise ValueError("Visual Delta requires distillation.distillation_loss.use_policy_gradient=True.")
+        if (
+            self.visual_delta.enabled
+            and not self.distillation_loss.use_policy_gradient
+            and loss_mode != "reverse_kl_topk"
+        ):
+            raise ValueError(
+                "Visual Delta with distillation.distillation_loss.use_policy_gradient=False is only supported "
+                "as a teacher-distribution correction for supervised loss_mode=reverse_kl_topk."
+            )
 
         self.teacher_models = self._resolve_teacher_models()
         teacher_world_size_sum = 0
+        require_targeted_logprobs = self.visual_delta.enabled and loss_mode == "reverse_kl_topk"
         for teacher_model in self.teacher_models.values():
             teacher_model.validate_and_prepare_for_distillation(
                 use_topk=self.distillation_loss.loss_settings.use_topk,
                 topk=self.distillation_loss.topk,
+                require_targeted_logprobs=require_targeted_logprobs,
             )
             teacher_world_size_sum += teacher_model.world_size
         total_pool_size = self.n_gpus_per_node * self.nnodes

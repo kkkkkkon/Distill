@@ -43,6 +43,16 @@ def is_distillation_enabled(config: Optional[DistillationConfig]) -> bool:
     return config.enabled
 
 
+def is_distillation_only(config: DistillationConfig | None) -> bool:
+    """Whether actor forward can omit current-policy log probabilities."""
+    if not is_distillation_enabled(config):
+        return False
+    loss_config = config.distillation_loss
+    return (
+        loss_config.loss_settings.use_topk and not loss_config.use_task_rewards and not loss_config.use_policy_gradient
+    )
+
+
 @dataclass
 class DistillationLossSettings(BaseConfig):
     """
@@ -120,6 +130,32 @@ def compute_distillation_loss_range(
     }
 
 
+def _apply_visual_delta_to_teacher_topk(
+    teacher_topk_log_probs: torch.Tensor,
+    visual_delta: torch.Tensor,
+    correction_scale: float,
+) -> torch.Tensor:
+    """Redistribute teacher top-k mass using aligned visual deltas.
+
+    ``full_logprob + scale * (full_logprob - masked_logprob)`` increases the
+    relative target weight of tokens whose teacher probability depends on the
+    image. Renormalization preserves the original truncated top-k mass, so the
+    existing top-k KL remains well-defined and comparable in scale.
+    """
+    assert teacher_topk_log_probs.is_nested and visual_delta.is_nested
+    assert teacher_topk_log_probs.shape == visual_delta.shape
+    full_values = teacher_topk_log_probs.values()
+    delta_values = visual_delta.values()
+    full_values_fp32 = full_values.float()
+    corrected_logits = full_values_fp32 + correction_scale * delta_values.float()
+    topk_log_mass = torch.logsumexp(full_values_fp32, dim=-1, keepdim=True)
+    corrected_values = torch.log_softmax(corrected_logits, dim=-1) + topk_log_mass
+    return torch.nested.nested_tensor_from_jagged(
+        corrected_values.to(full_values.dtype),
+        offsets=teacher_topk_log_probs.offsets(),
+    )
+
+
 def compute_topk_loss(
     config: ActorConfig,
     distillation_config: DistillationConfig,
@@ -162,10 +198,17 @@ def compute_topk_loss(
     teacher_topk_log_probs = data["teacher_logprobs"]
     teacher_topk_ids = data["teacher_ids"]
     if distillation_config.visual_delta.enabled:
-        # Visual Delta is packed in one trailing column when it augments a
-        # top-k objective. It must not enter the distributional KL itself.
+        # Layout: K full-image top-k scores followed by K aligned Visual
+        # Deltas for those same token IDs.
+        assert teacher_topk_log_probs.shape[-1] == 2 * topk
+        assert teacher_topk_ids.shape[-1] == topk
+        visual_delta = teacher_topk_log_probs[..., topk:]
         teacher_topk_log_probs = teacher_topk_log_probs[..., :topk]
-        teacher_topk_ids = teacher_topk_ids[..., :topk]
+        teacher_topk_log_probs = _apply_visual_delta_to_teacher_topk(
+            teacher_topk_log_probs=teacher_topk_log_probs,
+            visual_delta=visual_delta,
+            correction_scale=distillation_config.visual_delta.reward_scale,
+        )
     outputs = distillation_loss_fn(
         student_logits=student_logits,
         teacher_topk_log_probs=teacher_topk_log_probs,
@@ -246,6 +289,38 @@ def distillation_ppo_loss(
     return policy_loss, policy_metrics
 
 
+def _compute_policy_gradient_loss(
+    config: ActorConfig,
+    loss_config: DistillationLossConfig,
+    model_output: dict,
+    data: TensorDict,
+    advantages: torch.Tensor,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Apply the configured policy loss to detached token-level advantages."""
+    policy_loss_fn = get_policy_loss_fn(loss_config.policy_loss_mode)
+    for key, value in config.global_batch_info.items():
+        loss_config.global_batch_info[key] = value
+
+    log_prob = no_padding_2_padding(model_output["log_probs"], data)
+    old_log_prob = data["old_log_probs"]
+    if old_log_prob.is_nested:
+        old_log_prob = old_log_prob.to_padded_tensor(0.0)
+    response_mask = data["response_mask"]
+    if response_mask.is_nested:
+        response_mask = response_mask.to_padded_tensor(False)
+
+    assert log_prob.shape == old_log_prob.shape == advantages.shape == response_mask.shape
+    return policy_loss_fn(
+        old_log_prob=old_log_prob,
+        log_prob=log_prob,
+        advantages=advantages.detach(),
+        response_mask=response_mask,
+        loss_agg_mode=config.loss_agg_mode,
+        config=loss_config,
+        rollout_is_weights=data.get("rollout_is_weights", None),
+    )
+
+
 def distillation_loss(
     config: ActorConfig,
     distillation_config: DistillationConfig,
@@ -280,24 +355,12 @@ def distillation_loss(
 
     if loss_config.use_policy_gradient:
         # Use negative distillation loss as reward, as done by https://thinkingmachines.ai/blog/on-policy-distillation/.
-        policy_loss_fn = get_policy_loss_fn(loss_config.policy_loss_mode)
-        for k, v in config.global_batch_info.items():
-            loss_config.global_batch_info[k] = v
-        log_prob = no_padding_2_padding(model_output["log_probs"], data)
-        old_log_prob = data["old_log_probs"]
-        if old_log_prob.is_nested:
-            old_log_prob = data["old_log_probs"].to_padded_tensor(0.0)
-        if response_mask.is_nested:
-            response_mask = response_mask.to_padded_tensor(False)
-        rollout_is_weights = data.get("rollout_is_weights", None)
-        distillation_loss, pg_metrics = policy_loss_fn(
-            old_log_prob=old_log_prob,
-            log_prob=log_prob,
+        distillation_loss, pg_metrics = _compute_policy_gradient_loss(
+            config=config,
+            loss_config=loss_config,
+            model_output=model_output,
+            data=data,
             advantages=-distillation_losses.detach(),
-            response_mask=response_mask,
-            loss_agg_mode=loss_agg_mode,
-            config=loss_config,
-            rollout_is_weights=rollout_is_weights,
         )
         pg_metrics = {f"distillation/{k[len('actor/') :]}": v for k, v in pg_metrics.items()}
         distillation_metrics.update(pg_metrics)
@@ -376,28 +439,23 @@ def compute_forward_kl_topk(
         **overlap_metrics,
     }
 
-    # Due to use of top-k, student and teacher distributions don't sum to 1 -> divergences can be negative.
+    # Log-ratio clamping can break exact KL non-negativity; also guard against
+    # small negative values from floating-point roundoff.
     distillation_losses = distillation_losses.clamp_min(0.0)
 
     visual_delta_config = getattr(distillation_config, "visual_delta", None)
     if visual_delta_config is not None and visual_delta_config.enabled:
-        # Config validation restricts this additive path to reverse_kl_topk.
+        # The top-k KL was already computed from the Visual-Delta-corrected
+        # teacher distribution in ``compute_topk_loss``. Collect diagnostics
+        # from the packed per-candidate deltas here.
         assert distillation_config.distillation_loss.loss_mode == "reverse_kl_topk"
-        teacher_scores = no_padding_2_padding(data["teacher_logprobs"], data)
-        topk = distillation_config.distillation_loss.topk
-        assert topk is not None and teacher_scores.shape[-1] == topk + 1
-        visual_delta = teacher_scores[..., topk]
-        scaled_visual_delta, visual_delta_metrics = _scale_visual_delta(
+        visual_delta = _extract_visual_delta(data, distillation_config)
+        _, visual_delta_metrics = _scale_visual_delta(
             visual_delta, response_mask_bool, visual_delta_config.reward_scale
         )
-        reverse_kl_losses = distillation_losses
-        distillation_losses = reverse_kl_losses - scaled_visual_delta
         distillation_metrics.update(visual_delta_metrics)
-        distillation_metrics["distillation/reverse_kl_topk_loss_mean"] = Metric(
-            AggregationType.MEAN, reverse_kl_losses[response_mask_bool].mean()
-        )
-        distillation_metrics["distillation/combined_advantage_mean"] = Metric(
-            AggregationType.MEAN, (-distillation_losses[response_mask_bool]).mean()
+        distillation_metrics["distillation/visual_delta_corrected_kl_mean"] = Metric(
+            AggregationType.MEAN, distillation_losses[response_mask_bool].mean()
         )
 
     return distillation_losses, distillation_metrics
@@ -407,7 +465,7 @@ def _scale_visual_delta(
     visual_delta: torch.Tensor, response_mask_bool: torch.Tensor, reward_scale: float
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     """Scale Visual Delta and collect metrics shared by standalone/additive modes."""
-    assert visual_delta.shape == response_mask_bool.shape
+    assert visual_delta.shape == response_mask_bool.shape or visual_delta.shape[:-1] == response_mask_bool.shape
     scaled_visual_delta = visual_delta * reward_scale
     valid_delta = visual_delta[response_mask_bool]
     valid_scaled_delta = scaled_visual_delta[response_mask_bool]
@@ -420,6 +478,14 @@ def _scale_visual_delta(
         "distillation/visual_delta_positive_fraction": Metric(AggregationType.MEAN, (valid_delta > 0).float().mean()),
     }
     return scaled_visual_delta, metrics
+
+
+def _extract_visual_delta(data: TensorDict, distillation_config: DistillationConfig) -> torch.Tensor:
+    """Extract K Visual Delta columns packed after teacher top-k scores."""
+    teacher_scores = no_padding_2_padding(data["teacher_logprobs"], data)
+    topk = distillation_config.distillation_loss.topk
+    assert topk is not None and teacher_scores.shape[-1] == 2 * topk
+    return teacher_scores[..., topk:]
 
 
 @register_distillation_loss(DistillationLossSettings(names=["visual_delta"], use_estimator=True))  # type: ignore[arg-type]

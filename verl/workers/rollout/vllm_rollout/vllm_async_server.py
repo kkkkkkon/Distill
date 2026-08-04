@@ -51,6 +51,7 @@ from verl.workers.rollout.utils import (
     qwen2_5_vl_dedup_image_tokens,
     run_uvicorn,
 )
+from verl.workers.rollout.vllm_rollout.targeted_prompt_logprobs import TARGET_PROMPT_LOGPROBS_KEY
 from verl.workers.rollout.vllm_rollout.utils import (
     VLLM_LORA_INT_ID,
     VLLM_LORA_NAME,
@@ -171,6 +172,7 @@ class vLLMHttpServer:
         # model weights version, set by ServerAdapter when update weights.
         self.global_steps = None
         self._warned_missing_spec_decode_stats = False
+        self._targeted_prompt_logprobs_supported = False
 
         if self.rollout_mode != RolloutMode.HYBRID and self.config.load_format == "dummy":
             logger.warning(f"rollout mode is {self.rollout_mode}, load_format is dummy, set to auto")
@@ -477,6 +479,8 @@ class vLLMHttpServer:
                 "banned_token_ids": get_vision_placeholder_token_ids(self.model_config.processor),
             },
         )
+        targeted_prompt_logprobs_support = await engine_client.collective_rpc(method="enable_targeted_prompt_logprobs")
+        self._targeted_prompt_logprobs_supported = all(targeted_prompt_logprobs_support)
 
         build_app_sig = inspect.signature(build_app)
         supported_tasks: tuple[Any, ...] = ()
@@ -545,6 +549,12 @@ class vLLMHttpServer:
         Args:
             kv_transfer_params: vLLM KV-transfer payload for PD requests.
         """
+        extra_args = sampling_params.get("extra_args") or {}
+        if TARGET_PROMPT_LOGPROBS_KEY in extra_args and not self._targeted_prompt_logprobs_supported:
+            raise RuntimeError(
+                "This vLLM model runner does not support verl's per-position targeted prompt logprobs, "
+                "which are required for exact top-k Visual Delta."
+            )
         if self._disaggregation_role == "prefill" and self._pd_decode_peers and kv_transfer_params is None:
             return await self._pd_dispatch(
                 prompt_ids,

@@ -184,6 +184,28 @@ def _nested_from_rows(rows):
     return torch.nested.nested_tensor_from_jagged(values, offsets=offsets)
 
 
+def _topk_kl_with_tail_reference(student_logits, teacher_topk_logprobs, teacher_topk_ids, min_log_prob=None):
+    """Autograd reference for the K+1-class top-k KL implementations."""
+    student_topk_logprobs = torch.gather(torch.log_softmax(student_logits, dim=-1), dim=-1, index=teacher_topk_ids)
+    student_topk_probs = student_topk_logprobs.exp()
+    teacher_topk_probs = teacher_topk_logprobs.exp()
+
+    student_log_for_ratio = student_topk_logprobs
+    teacher_log_for_ratio = teacher_topk_logprobs
+    if min_log_prob is not None:
+        student_log_for_ratio = student_log_for_ratio.clamp_min(min_log_prob)
+        teacher_log_for_ratio = teacher_log_for_ratio.clamp_min(min_log_prob)
+
+    forward_topk = (teacher_topk_probs * (teacher_log_for_ratio - student_log_for_ratio)).sum(dim=-1)
+    reverse_topk = (student_topk_probs * (student_log_for_ratio - teacher_log_for_ratio)).sum(dim=-1)
+
+    student_tail = (1.0 - student_topk_probs.sum(dim=-1)).clamp(min=1e-8, max=1.0)
+    teacher_tail = (1.0 - teacher_topk_probs.sum(dim=-1)).clamp(min=1e-8, max=1.0)
+    forward_tail = teacher_tail * (teacher_tail.log() - student_tail.log())
+    reverse_tail = student_tail * (student_tail.log() - teacher_tail.log())
+    return forward_topk + forward_tail, reverse_topk + reverse_tail
+
+
 def test_forward_kl_topk_emits_overlap_metrics():
     logits = torch.tensor(
         [
@@ -224,21 +246,22 @@ def test_forward_kl_topk_emits_overlap_metrics():
     torch.testing.assert_close(output["overlap_token_advantage"], expected_ota)
 
 
-def test_mixed_kl_topk_is_equal_forward_reverse_mix():
+@pytest.mark.parametrize("use_chunked_topk", [False, True])
+def test_mixed_kl_topk_is_equal_forward_reverse_mix(use_chunked_topk):
     alpha = 0.5
     student_logits = torch.tensor(
         [[[1.2, -0.4, 0.7, 2.1], [0.1, 1.5, -0.8, 0.3]]], dtype=torch.float32, requires_grad=True
     )
     teacher_logits = torch.tensor([[[0.3, 1.1, -0.2, 0.8], [1.7, -0.5, 0.4, 0.2]]], dtype=torch.float32)
     teacher_logprobs = torch.log_softmax(teacher_logits, dim=-1)
-    teacher_ids = torch.arange(student_logits.shape[-1]).expand(student_logits.shape[1], -1)
-    nested_teacher_ids = _nested_from_rows(teacher_ids.tolist()).to(torch.int64)
-    nested_teacher_logprobs = _nested_from_rows(teacher_logprobs.squeeze(0).tolist()).to(torch.float32)
+    teacher_topk_logprobs, teacher_ids = torch.topk(teacher_logprobs, k=2, dim=-1)
+    nested_teacher_ids = _nested_from_rows(teacher_ids.squeeze(0).tolist()).to(torch.int64)
+    nested_teacher_logprobs = _nested_from_rows(teacher_topk_logprobs.squeeze(0).tolist()).to(torch.float32)
     config = SimpleNamespace(
         distillation_loss=SimpleNamespace(
             log_prob_min_clamp=None,
             mixed_kl_alpha=alpha,
-            use_chunked_topk=False,
+            use_chunked_topk=use_chunked_topk,
         )
     )
 
@@ -253,11 +276,7 @@ def test_mixed_kl_topk_is_equal_forward_reverse_mix():
     actual_grad = student_logits.grad.detach().clone()
 
     reference_logits = student_logits.detach().clone().requires_grad_(True)
-    student_logprobs = torch.log_softmax(reference_logits, dim=-1)
-    teacher_probs = teacher_logprobs.exp()
-    student_probs = student_logprobs.exp()
-    forward_kl = (teacher_probs * (teacher_logprobs - student_logprobs)).sum(dim=-1)
-    reverse_kl = (student_probs * (student_logprobs - teacher_logprobs)).sum(dim=-1)
+    forward_kl, reverse_kl = _topk_kl_with_tail_reference(reference_logits, teacher_topk_logprobs, teacher_ids)
     expected = alpha * forward_kl + (1.0 - alpha) * reverse_kl
     expected.sum().backward()
 
@@ -265,19 +284,20 @@ def test_mixed_kl_topk_is_equal_forward_reverse_mix():
     torch.testing.assert_close(actual_grad, reference_logits.grad)
 
 
-def test_reverse_kl_topk_matches_reference():
+@pytest.mark.parametrize("use_chunked_topk", [False, True])
+def test_reverse_kl_topk_matches_reference(use_chunked_topk):
     student_logits = torch.tensor(
         [[[1.2, -0.4, 0.7, 2.1], [0.1, 1.5, -0.8, 0.3]]], dtype=torch.float32, requires_grad=True
     )
     teacher_logits = torch.tensor([[[0.3, 1.1, -0.2, 0.8], [1.7, -0.5, 0.4, 0.2]]], dtype=torch.float32)
     teacher_logprobs = torch.log_softmax(teacher_logits, dim=-1)
-    teacher_ids = torch.arange(student_logits.shape[-1]).expand(student_logits.shape[1], -1)
-    nested_teacher_ids = _nested_from_rows(teacher_ids.tolist()).to(torch.int64)
-    nested_teacher_logprobs = _nested_from_rows(teacher_logprobs.squeeze(0).tolist()).to(torch.float32)
+    teacher_topk_logprobs, teacher_ids = torch.topk(teacher_logprobs, k=2, dim=-1)
+    nested_teacher_ids = _nested_from_rows(teacher_ids.squeeze(0).tolist()).to(torch.int64)
+    nested_teacher_logprobs = _nested_from_rows(teacher_topk_logprobs.squeeze(0).tolist()).to(torch.float32)
     config = SimpleNamespace(
         distillation_loss=SimpleNamespace(
             log_prob_min_clamp=None,
-            use_chunked_topk=False,
+            use_chunked_topk=use_chunked_topk,
         )
     )
 
@@ -292,12 +312,38 @@ def test_reverse_kl_topk_matches_reference():
     actual_grad = student_logits.grad.detach().clone()
 
     reference_logits = student_logits.detach().clone().requires_grad_(True)
-    student_logprobs = torch.log_softmax(reference_logits, dim=-1)
-    expected = (student_logprobs.exp() * (student_logprobs - teacher_logprobs)).sum(dim=-1)
+    _, expected = _topk_kl_with_tail_reference(reference_logits, teacher_topk_logprobs, teacher_ids)
     expected.sum().backward()
 
     torch.testing.assert_close(output["distillation_losses"], expected)
     torch.testing.assert_close(actual_grad, reference_logits.grad)
+
+
+def test_reverse_kl_topk_penalizes_probability_escaping_into_tail():
+    # Teacher puts 99.8% mass on its top-2, while the student puts only 38%
+    # there. The collapsed OTHER term must account for the remaining 62%.
+    student_probs = torch.tensor([0.19, 0.19, 0.62])
+    teacher_topk_probs = torch.tensor([0.6, 0.398])
+    teacher_ids = torch.tensor([[[0, 1]]])
+    student_logits = student_probs.log().reshape(1, 1, -1)
+    nested_teacher_ids = _nested_from_rows(teacher_ids.squeeze(0).tolist()).to(torch.int64)
+    nested_teacher_logprobs = _nested_from_rows([teacher_topk_probs.log().tolist()]).to(torch.float32)
+    config = SimpleNamespace(distillation_loss=SimpleNamespace(log_prob_min_clamp=None, use_chunked_topk=False))
+
+    output = compute_fsdp_reverse_kl_topk(
+        student_logits=student_logits,
+        teacher_topk_log_probs=nested_teacher_logprobs,
+        teacher_topk_ids=nested_teacher_ids,
+        config=config,
+        data_format="thd",
+    )
+
+    student_tail = torch.tensor(0.62)
+    teacher_tail = torch.tensor(0.002)
+    expected_tail = student_tail * (student_tail.log() - teacher_tail.log())
+    expected_topk = (student_probs[:2] * (student_probs[:2].log() - teacher_topk_probs.log())).sum()
+    torch.testing.assert_close(output["distillation_losses"], (expected_topk + expected_tail).reshape(1, 1))
+    assert expected_tail > 3.5
 
 
 def test_reverse_kl_modes_select_the_intended_optimization_path():
@@ -313,7 +359,7 @@ def test_reverse_kl_modes_select_the_intended_optimization_path():
         DistillationLossConfig(loss_mode="reverse_kl", use_policy_gradient=False)
 
 
-@pytest.mark.parametrize("mixed_kl_alpha", [0.0, 0.5])
+@pytest.mark.parametrize("mixed_kl_alpha", [None, 0.0, 0.5])
 @pytest.mark.parametrize("log_prob_min_clamp", [None, -2.0])
 def test_megatron_reverse_and_mixed_kl_autograd_match_reference(log_prob_min_clamp, mixed_kl_alpha):
     student_logits = torch.tensor(
@@ -321,7 +367,7 @@ def test_megatron_reverse_and_mixed_kl_autograd_match_reference(log_prob_min_cla
     )
     teacher_logits = torch.tensor([[[0.3, 1.1, -2.2, 0.8], [1.7, -2.5, 0.4, 0.2]]], dtype=torch.float32)
     teacher_logprobs = torch.log_softmax(teacher_logits, dim=-1)
-    teacher_ids = torch.arange(student_logits.shape[-1]).expand(*student_logits.shape[:2], -1)
+    teacher_topk_logprobs, teacher_ids = torch.topk(teacher_logprobs, k=2, dim=-1)
 
     fake_parallel_state = types.ModuleType("megatron.core.parallel_state")
     fake_parallel_state.get_tensor_model_parallel_group = lambda: None
@@ -363,7 +409,7 @@ def test_megatron_reverse_and_mixed_kl_autograd_match_reference(log_prob_min_cla
         ):
             actual = megatron_losses._VocabParallelKLDivergence.apply(
                 student_logits,
-                teacher_logprobs,
+                teacher_topk_logprobs,
                 teacher_ids,
                 log_prob_min_clamp,
                 mixed_kl_alpha,
@@ -372,16 +418,12 @@ def test_megatron_reverse_and_mixed_kl_autograd_match_reference(log_prob_min_cla
     actual_grad = student_logits.grad.detach().clone()
 
     reference_logits = student_logits.detach().clone().requires_grad_(True)
-    student_logprobs = torch.log_softmax(reference_logits, dim=-1)
-    reference_teacher_logprobs = teacher_logprobs
-    if log_prob_min_clamp is not None:
-        student_logprobs = student_logprobs.clamp_min(log_prob_min_clamp)
-        reference_teacher_logprobs = reference_teacher_logprobs.clamp_min(log_prob_min_clamp)
-    teacher_probs = reference_teacher_logprobs.exp()
-    student_probs = student_logprobs.exp()
-    forward_kl = (teacher_probs * (reference_teacher_logprobs - student_logprobs)).sum(dim=-1)
-    reverse_kl = (student_probs * (student_logprobs - reference_teacher_logprobs)).sum(dim=-1)
-    expected = mixed_kl_alpha * forward_kl + (1.0 - mixed_kl_alpha) * reverse_kl
+    forward_kl, reverse_kl = _topk_kl_with_tail_reference(
+        reference_logits, teacher_topk_logprobs, teacher_ids, log_prob_min_clamp
+    )
+    expected = (
+        forward_kl if mixed_kl_alpha is None else mixed_kl_alpha * forward_kl + (1.0 - mixed_kl_alpha) * reverse_kl
+    )
     expected.sum().backward()
 
     torch.testing.assert_close(actual, expected)

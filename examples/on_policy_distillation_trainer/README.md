@@ -28,30 +28,42 @@ the single-teacher scripts. The MOPD script exposes per-teacher overrides.
 ## Perp / Visual Delta Distillation
 
 `run_qwen3_vl_2b_geo3k_perp_fsdp.sh` inherits every training default from
-`run_qwen3_vl_2b_fsdp_geo3k.sh`, keeps its reverse-KL-top-k reward, and adds a
-token-level visual delta:
+`run_qwen3_vl_2b_fsdp_geo3k.sh` and corrects the full-image teacher top-k
+distribution using an image-masked counterfactual. For each full-image top-k
+token `i`:
 
 ```text
-advantage = -reverse_kl_topk_loss
-            + reward_scale * (
-                log p_teacher(token | full image)
-                - log p_teacher(token | patch-masked image)
-              )
+visual_delta_i = log_p_teacher_full(i) - log_p_teacher_masked(i)
+corrected_logit_i = log_p_teacher_full(i) + reward_scale * visual_delta_i
 ```
+
+The corrected logits are normalized while preserving the original teacher
+top-k probability mass, then used by reverse-KL-top-k:
+
+```text
+loss = reverse_kl_topk(student, corrected_teacher_topk)
+```
+
+This keeps the full supervised distributional gradient when
+`USE_POLICY_GRADIENT=false`. The full-image teacher selects the per-position
+token set `T`; the masked vLLM worker computes normalized log-probabilities for
+those exact IDs. It normalizes over the complete vocabulary on-device and only
+returns `[sequence_length, topk]`, avoiding a full-vocabulary result transfer.
 
 The feature is disabled by default. The wrapper enables these settings:
 
 - `distillation.visual_delta.enabled=True`
 - `distillation.distillation_loss.loss_mode=reverse_kl_topk`
-- `distillation.distillation_loss.use_policy_gradient=True`
+- `distillation.distillation_loss.use_policy_gradient=False`
 
 Masking defaults to 70% of 14x14 image patches. Override it with
 `VISUAL_DELTA_MASK_RATIO`, `VISUAL_DELTA_REWARD_SCALE`, `VISUAL_DELTA_PATCH_SIZE`,
 `VISUAL_DELTA_MASK_FILL_VALUE`, and `VISUAL_DELTA_SEED`. Enabling this mode
-performs three teacher-forcing passes per student trajectory: full-image top-k
-for reverse KL, full-image sampled-token scoring, and masked-image sampled-token
-scoring. The student always rolls out from the full image.
+performs two teacher-forcing passes per student trajectory: full-image top-k and
+masked-image targeted scoring on the same top-k IDs. Exact top-k Visual Delta
+currently requires the vLLM teacher backend. The student always rolls out from
+the full image.
 
-In this wrapper, `VISUAL_DELTA_REWARD_SCALE` defaults to `0.01` and multiplies
-only the computed full-minus-masked delta. It does not scale the reverse-KL
-term. The underlying config default remains `1.0` for other launchers.
+In this wrapper, `VISUAL_DELTA_REWARD_SCALE` defaults to `0.01` and controls
+how strongly the full-minus-masked delta redistributes teacher top-k mass. The
+underlying config default remains `1.0` for other launchers.

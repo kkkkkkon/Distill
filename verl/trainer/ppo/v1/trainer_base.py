@@ -47,7 +47,7 @@ from verl.single_controller.ray import (
     ResourcePoolManager,
     create_colocated_worker_cls,
 )
-from verl.trainer.distillation import is_distillation_enabled
+from verl.trainer.distillation import is_distillation_enabled, is_distillation_only
 from verl.trainer.ppo import core_algos
 from verl.trainer.ppo.core_algos import agg_loss
 from verl.trainer.ppo.metric_utils import (
@@ -1615,14 +1615,9 @@ class PPOTrainer(ABC):
             if is_distillation_enabled(self.config.get("distillation"))
             else False
         )
-        distillation_only = False  # distillation_only flag means we can skip policy loss and reduce mem footprint
-        if is_distillation_enabled(self.config.get("distillation")):
-            distillation_loss_cfg = self.distillation_config.distillation_loss
-            distillation_only = (
-                distillation_use_topk
-                and not distillation_loss_cfg.use_task_rewards
-                and not distillation_loss_cfg.use_policy_gradient
-            )
+        # Visual Delta corrects the teacher distribution inside supervised
+        # top-k KL, so current-policy sampled-token log probabilities can be omitted.
+        distillation_only = is_distillation_only(self.distillation_config)
         extra_info = {
             "calculate_entropy": calculate_entropy,
             "distillation_use_topk": distillation_use_topk,

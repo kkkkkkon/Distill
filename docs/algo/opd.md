@@ -276,7 +276,9 @@ Distillation divergence to use. Default: `"k3"`.
 
 Two registered families:
 
-- **Top-k** (`forward_kl_topk`): forward KL using the teacher's top-k logits.
+- **Top-k** (`forward_kl_topk`, `reverse_kl_topk`, `mixed_kl`): KL over
+  the teacher's top-k tokens plus one `OTHER` category that aggregates the
+  remaining teacher and student probability mass.
 - **Single-sample KL estimators** (`kl`, `k1`, `abs`, `mse`, `k2`,
   `low_var_kl`, `k3`): per-token Monte Carlo estimators of reverse KL
   computed from the student's `log_probs` and the teacher's single

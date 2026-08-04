@@ -155,6 +155,7 @@ class vLLMColocateWorkerExtension:
     Feature support:
     1. LoRA
     2. Online FP8 quantization
+    3. Per-position targeted prompt logprobs
     """
 
     def __new__(cls, **kwargs):
@@ -207,6 +208,12 @@ class vLLMColocateWorkerExtension:
         instance._is_qat_model = _is_qat_model
         instance._is_modelopt_qat = _is_modelopt_qat
         return instance
+
+    def enable_targeted_prompt_logprobs(self) -> bool:
+        """Patch this worker's model runner to gather caller-provided prompt token IDs."""
+        from verl.workers.rollout.vllm_rollout.targeted_prompt_logprobs import enable_targeted_prompt_logprobs
+
+        return enable_targeted_prompt_logprobs(self.model_runner)
 
     def _get_drafter_model(self):
         """Return the drafter's model object, or None if unavailable."""

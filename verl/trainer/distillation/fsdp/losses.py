@@ -63,15 +63,6 @@ def _chunked_topk_log_probs(
     return out.reshape(B, T, K)
 
 
-def kl_divergence(log_q: torch.Tensor, log_p: torch.Tensor) -> torch.Tensor:
-    """Compute KL divergence between two distributions given their log probabilities."""
-    log_p = log_p.float()
-    log_q = log_q.float()
-    p = log_p.exp()
-    kld = p * (log_p - log_q)
-    return kld.sum(dim=-1)
-
-
 def _compute_topk_kl(
     student_logits: torch.Tensor,
     teacher_topk_log_probs: torch.Tensor,
@@ -80,7 +71,7 @@ def _compute_topk_kl(
     data_format: str,
     mixed_kl_alpha: float | None,
 ) -> dict[str, torch.Tensor]:
-    """Compute forward or mixed KL using teacher top-k log probabilities.
+    """Compute forward or mixed KL over teacher top-k plus OTHER.
 
     Args:
         student_logits: (bsz, seqlen/sp_size, vocab_size).
@@ -123,23 +114,50 @@ def _compute_topk_kl(
         student_log_probs = F.log_softmax(student_logits, dim=-1)
         student_topk_ids = torch.topk(student_log_probs, k=teacher_topk_ids.shape[-1], dim=-1).indices
         student_topk_log_probs = torch.gather(student_log_probs, dim=-1, index=teacher_topk_ids)
-    student_mass = student_topk_log_probs.exp().sum(dim=-1)
-    teacher_mass = teacher_topk_log_probs.exp().sum(dim=-1)
+    # Keep the original probabilities as KL weights. ``log_prob_min_clamp``
+    # only stabilizes the log-ratios; using clamped probabilities as weights
+    # would make the top-k and tail masses inconsistent.
+    student_topk_log_probs_fp32 = student_topk_log_probs.float()
+    teacher_topk_log_probs_fp32 = teacher_topk_log_probs.float()
+    student_topk_probs = student_topk_log_probs_fp32.exp()
+    teacher_topk_probs = teacher_topk_log_probs_fp32.exp()
+    student_mass = student_topk_probs.sum(dim=-1)
+    teacher_mass = teacher_topk_probs.sum(dim=-1)
+
+    student_log_for_ratio = student_topk_log_probs_fp32
+    teacher_log_for_ratio = teacher_topk_log_probs_fp32
     if loss_config.log_prob_min_clamp is not None:
-        student_topk_log_probs = student_topk_log_probs.clamp_min(loss_config.log_prob_min_clamp)
-        teacher_topk_log_probs = teacher_topk_log_probs.clamp_min(loss_config.log_prob_min_clamp)
-    forward_kl = kl_divergence(log_q=student_topk_log_probs, log_p=teacher_topk_log_probs)
+        student_log_for_ratio = student_log_for_ratio.clamp_min(loss_config.log_prob_min_clamp)
+        teacher_log_for_ratio = teacher_log_for_ratio.clamp_min(loss_config.log_prob_min_clamp)
+
+    forward_topk_kl = (teacher_topk_probs * (teacher_log_for_ratio - student_log_for_ratio)).sum(dim=-1)
+    reverse_topk_kl = (student_topk_probs * (student_log_for_ratio - teacher_log_for_ratio)).sum(dim=-1)
+
+    # Collapse every token outside the teacher top-k set into one OTHER
+    # category. This produces K+1-class distributions whose masses sum to
+    # one, preventing the student from moving probability outside top-k
+    # without paying a KL penalty. The residual clamp only guards against
+    # small negative values caused by FP32 summation roundoff.
+    tail_eps = 1e-8
+    student_tail = (1.0 - student_mass).clamp(min=tail_eps, max=1.0)
+    teacher_tail = (1.0 - teacher_mass).clamp(min=tail_eps, max=1.0)
+    student_tail_log = student_tail.log()
+    teacher_tail_log = teacher_tail.log()
+    forward_tail_kl = teacher_tail * (teacher_tail_log - student_tail_log)
+    reverse_tail_kl = student_tail * (student_tail_log - teacher_tail_log)
+
+    forward_kl = forward_topk_kl + forward_tail_kl
+    reverse_kl = reverse_topk_kl + reverse_tail_kl
     if mixed_kl_alpha is None:
         distillation_losses = forward_kl
     else:
-        reverse_kl = kl_divergence(log_q=teacher_topk_log_probs, log_p=student_topk_log_probs)
         distillation_losses = mixed_kl_alpha * forward_kl + (1.0 - mixed_kl_alpha) * reverse_kl
 
     # Diagnostics for tracking teacher/student top-k overlap in OPD, following
     # "Rethinking On-Policy Distillation of Large Language Models" (arXiv:2604.13016).
     overlap_mask = (teacher_topk_ids.unsqueeze(-1) == student_topk_ids.unsqueeze(-2)).any(dim=-1)
     overlap_count = overlap_mask.sum(dim=-1)
-    token_kl = teacher_topk_log_probs.exp() * (teacher_topk_log_probs - student_topk_log_probs)
+    token_kl = teacher_topk_probs * (teacher_log_for_ratio - student_log_for_ratio)
     overlap_token_advantage_sum = (-token_kl * overlap_mask).sum(dim=-1)
     overlap_token_advantage = overlap_token_advantage_sum / overlap_count.clamp_min(1)
     overlap_token_advantage = torch.where(
@@ -162,7 +180,7 @@ def compute_forward_kl_topk(
     config: DistillationConfig,
     data_format: str,
 ) -> dict[str, torch.Tensor]:
-    """Compute forward KL on the teacher top-k support."""
+    """Compute forward KL on teacher top-k plus a collapsed OTHER category."""
     return _compute_topk_kl(
         student_logits=student_logits,
         teacher_topk_log_probs=teacher_topk_log_probs,
@@ -180,7 +198,7 @@ def compute_mixed_kl_topk(
     config: DistillationConfig,
     data_format: str,
 ) -> dict[str, torch.Tensor]:
-    """Mix forward and reverse KL on the teacher top-k support."""
+    """Mix forward and reverse KL on teacher top-k plus OTHER."""
     return _compute_topk_kl(
         student_logits=student_logits,
         teacher_topk_log_probs=teacher_topk_log_probs,
@@ -198,7 +216,7 @@ def compute_reverse_kl_topk(
     config: DistillationConfig,
     data_format: str,
 ) -> dict[str, torch.Tensor]:
-    """Compute reverse KL on the teacher top-k support."""
+    """Compute reverse KL on teacher top-k plus a collapsed OTHER category."""
     return _compute_topk_kl(
         student_logits=student_logits,
         teacher_topk_log_probs=teacher_topk_log_probs,

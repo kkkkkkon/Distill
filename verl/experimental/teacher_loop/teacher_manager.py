@@ -32,6 +32,7 @@ from verl.workers.config import (
     VisualDeltaConfig,
 )
 from verl.workers.rollout.llm_server import LLMServerClient
+from verl.workers.rollout.vllm_rollout.targeted_prompt_logprobs import TARGET_PROMPT_LOGPROBS_KEY
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
@@ -171,11 +172,13 @@ class AsyncTeacherLLMServerManager:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute teacher scores for a single unpadded student sequence.
 
-        For standalone Visual Delta, the second return value is the sampled-token
-        ``full_logprob - masked_logprob`` delta. When Visual Delta augments a
-        reverse-KL objective, the delta is packed into the final column after
-        the ordinary teacher scores. Reusing the teacher score tensor keeps the
-        actor and trainer data flow unchanged.
+        For standalone Visual Delta and sampled reverse KL, the second return
+        value is the sampled-token ``full_logprob - masked_logprob`` delta.
+        When Visual Delta augments reverse-KL-top-k, one aligned delta per
+        full-image teacher top-k token is packed after the ordinary top-k
+        scores. The full-image IDs are passed into the masked vLLM worker so it
+        gathers those exact scores on-device. Reusing the teacher tensors keeps
+        the actor/trainer data flow unchanged.
         """
         multi_modal_data = multi_modal_data or {}
         teacher_key = self._resolve_teacher_key(routing_key)
@@ -213,31 +216,35 @@ class AsyncTeacherLLMServerManager:
 
         loss_mode = self.distillation_loss_config.loss_mode
         if loss_mode == "reverse_kl_topk":
-            # The top-k response intentionally discards the sampled token when
-            # it falls outside the teacher's top-k. Request sampled-token
-            # scores separately so Visual Delta remains exact.
-            sampled_token_params = dict(sampling_params)
-            sampled_token_params["prompt_logprobs"] = 0
-            full_topk_result, full_result, masked_result = await asyncio.gather(
-                score(multi_modal_data),
-                score(multi_modal_data, sampled_token_params),
-                score(masked_modal_data, sampled_token_params),
+            # vLLM 0.19 stores primitive arrays instead of one Python Logprob
+            # object per position/candidate, substantially reducing host memory.
+            full_sampling_params = dict(sampling_params)
+            full_sampling_params["flat_logprobs"] = True
+            full_ids, full_logprobs = await score(
+                multi_modal_data,
+                request_sampling_params=full_sampling_params,
             )
-            full_topk_ids, full_topk_logprobs = full_topk_result
-            full_ids, full_logprobs = full_result
-            masked_ids, masked_logprobs = masked_result
-            if not torch.equal(full_ids, masked_ids):
-                raise RuntimeError("Full and masked teacher passes returned different sampled token ids.")
-            if full_logprobs.shape != masked_logprobs.shape:
+            masked_sampling_params = dict(full_sampling_params)
+            masked_sampling_params["extra_args"] = {
+                **(masked_sampling_params.get("extra_args") or {}),
+                TARGET_PROMPT_LOGPROBS_KEY: full_ids.tolist(),
+            }
+            masked_ids, masked_logprobs = await score(
+                masked_modal_data,
+                request_sampling_params=masked_sampling_params,
+            )
+            if not torch.equal(masked_ids, full_ids):
                 raise RuntimeError(
-                    "Full and masked teacher passes returned different sampled-token log-probability shapes: "
-                    f"{full_logprobs.shape} != {masked_logprobs.shape}."
+                    "Masked vLLM targeted prompt logprobs did not return the full-image teacher's "
+                    "top-k token IDs in the same order."
+                )
+            if masked_logprobs.shape != full_logprobs.shape:
+                raise RuntimeError(
+                    "Masked vLLM targeted prompt logprobs returned the wrong shape: "
+                    f"{masked_logprobs.shape} != {full_logprobs.shape}."
                 )
             visual_delta = full_logprobs - masked_logprobs
-            return (
-                torch.cat((full_topk_ids, full_ids), dim=-1),
-                torch.cat((full_topk_logprobs, visual_delta), dim=-1),
-            )
+            return full_ids, torch.cat((full_logprobs, visual_delta), dim=-1)
 
         (full_ids, full_logprobs), (masked_ids, masked_logprobs) = await asyncio.gather(
             score(multi_modal_data), score(masked_modal_data)

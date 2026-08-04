@@ -13,8 +13,6 @@
 # limitations under the License.
 
 
-from typing import Optional
-
 import torch
 
 from verl.models.mcore.util import (
@@ -67,7 +65,7 @@ class _VocabParallelKLDivergence(torch.autograd.Function):
         vp_logits: torch.Tensor,
         target_topk_logps: torch.Tensor,
         target_topk_indices: torch.Tensor,
-        log_prob_min_clamp: Optional[float],
+        log_prob_min_clamp: float | None,
         mixed_kl_alpha: float | None,
     ):
         """
@@ -102,23 +100,22 @@ class _VocabParallelKLDivergence(torch.autograd.Function):
             target_topk_indices < vocab_end_index
         )
 
-        # Convert global indices -> local indices for this shard.
-        # For indices not on this shard, set index=0 as a dummy (and mask them out later).
+        # Convert global indices -> local indices for this shard. For indices
+        # not on this shard, use index 0 as a dummy and mask it out later.
         target_topk_indices = target_topk_indices.clone()
-        target_topk_logps = target_topk_logps.clone()
+        target_topk_logps = target_topk_logps.clone().float()
         target_topk_indices = target_topk_indices - vocab_start_index
         target_topk_indices[~topk_indices_in_vocab_mask] = 0
 
-        # Target probs/logps (teacher distribution restricted to top-k), masked to this shard.
-        # Note: `target_topk_mass` is computed *before* masking-out-of-shard entries, so it represents
-        # the mass of the provided top-k distribution (global), independent of TP sharding.
+        # Preserve the original teacher probabilities as KL weights. Clamping
+        # only the values in log-ratios keeps top-k and tail masses consistent.
+        target_topk_probs = target_topk_logps.exp()
+        target_topk_mass = target_topk_probs.sum(dim=-1)
+        target_log_for_ratio = target_topk_logps
         if log_prob_min_clamp is not None:
-            target_topk_logps = target_topk_logps.clamp_min(log_prob_min_clamp)
-        target_topk_logps = target_topk_logps.float()
-        target_topk_probs = torch.exp(target_topk_logps)
-        target_topk_mass = torch.sum(target_topk_probs, dim=-1)
+            target_log_for_ratio = target_log_for_ratio.clamp_min(log_prob_min_clamp)
         target_topk_probs[~topk_indices_in_vocab_mask] = 0
-        target_topk_logps[~topk_indices_in_vocab_mask] = 0
+        target_log_for_ratio[~topk_indices_in_vocab_mask] = 0
 
         # Gather source log probabilities at the target top-k indices (local indices)
         topk = target_topk_indices.size(-1)
@@ -129,83 +126,110 @@ class _VocabParallelKLDivergence(torch.autograd.Function):
         ]  # (b*s, topk)
         vp_source_topk_logps = vp_source_topk_logps_2d.view(target_topk_indices.shape)  # (b, s, topk)
 
-        # `active_mask` tracks entries that should receive gradient.
-        # If clamping is enabled, entries with log p_i <= clamp have zero gradient w.r.t. logits.
+        # Student probabilities also remain unclamped KL weights. The active
+        # mask only controls derivatives through clamped student log-ratios.
+        vp_source_topk_probs = vp_source_topk_logps.exp() * topk_indices_in_vocab_mask
+        student_log_for_ratio = vp_source_topk_logps
         active_mask = topk_indices_in_vocab_mask
         if log_prob_min_clamp is not None:
             active_mask = active_mask & (vp_source_topk_logps > log_prob_min_clamp)
-            vp_source_topk_logps = vp_source_topk_logps.clamp_min(log_prob_min_clamp)
-            target_active_probs = target_topk_probs.clone()
-            target_active_probs[~active_mask] = 0
-            target_active_mass = target_active_probs.sum(dim=-1)
+            student_log_for_ratio = student_log_for_ratio.clamp_min(log_prob_min_clamp)
+
+        target_active_probs = target_topk_probs * active_mask
+        target_active_mass = target_active_probs.sum(dim=-1)
+        if log_prob_min_clamp is not None:
             torch.distributed.all_reduce(
-                target_active_mass,
-                op=torch.distributed.ReduceOp.SUM,
-                group=get_tensor_model_parallel_group(),
+                target_active_mass, op=torch.distributed.ReduceOp.SUM, group=get_tensor_model_parallel_group()
             )
         else:
             target_active_mass = target_topk_mass
 
-        # For out-of-shard entries, log p is set to 0 so they contribute nothing after all-reduce.
-        vp_source_topk_logps[~topk_indices_in_vocab_mask] = 0
-
-        # Student probabilities on the teacher top-k support.
-        vp_source_topk_probs = vp_source_topk_logps.exp() * topk_indices_in_vocab_mask
+        # Out-of-shard entries contribute nothing to this rank's partial sums.
+        student_log_for_ratio[~topk_indices_in_vocab_mask] = 0
 
         # Forward KL: KL(P || Q), where P is the teacher and Q is the student.
-        per_token_forward_kl = torch.sum(
-            target_topk_probs * (target_topk_logps - vp_source_topk_logps),
+        per_token_forward_topk_kl = torch.sum(
+            target_topk_probs * (target_log_for_ratio - student_log_for_ratio),
             dim=-1,
-        )  # (b, s)
+        )
+        torch.distributed.all_reduce(
+            per_token_forward_topk_kl,
+            op=torch.distributed.ReduceOp.SUM,
+            group=get_tensor_model_parallel_group(),
+        )
+
+        # The student top-k mass is a global sum across vocabulary shards.
+        per_token_topk_mass = vp_source_topk_probs.sum(dim=-1)
+        torch.distributed.all_reduce(
+            per_token_topk_mass,
+            op=torch.distributed.ReduceOp.SUM,
+            group=get_tensor_model_parallel_group(),
+        )
+
+        # Collapse all tokens outside teacher top-k into one OTHER category.
+        # The same 1e-8 residual clamp is used by the FSDP reference path.
+        tail_eps = 1e-8
+        source_tail_residual = 1.0 - per_token_topk_mass
+        source_tail = source_tail_residual.clamp(min=tail_eps, max=1.0)
+        target_tail = (1.0 - target_topk_mass).clamp(min=tail_eps, max=1.0)
+        source_tail_log = source_tail.log()
+        target_tail_log = target_tail.log()
+        per_token_forward_tail_kl = target_tail * (target_tail_log - source_tail_log)
+        per_token_forward_kl = per_token_forward_topk_kl + per_token_forward_tail_kl
+
+        # Tail gradients flow only while the residual is inside clamp bounds.
+        source_tail_active = (source_tail_residual > tail_eps) & (source_tail_residual < 1.0)
+        forward_tail_scale = source_tail_active * (target_tail / source_tail)
 
         if mixed_kl_alpha is None:
             per_token_kl_loss = per_token_forward_kl
             reverse_gradient_terms = torch.zeros_like(vp_source_topk_probs)
             reverse_gradient_sum = torch.zeros_like(per_token_forward_kl)
+            reverse_tail_slope = torch.zeros_like(per_token_forward_kl)
         else:
-            # Reverse KL on the same teacher top-k support: KL(Q || P).
-            per_token_reverse_kl = torch.sum(
-                vp_source_topk_probs * (vp_source_topk_logps - target_topk_logps),
+            # Reverse KL on the same K+1 categories: KL(Q || P).
+            reverse_log_ratio = student_log_for_ratio - target_log_for_ratio
+            per_token_reverse_topk_kl = torch.sum(
+                vp_source_topk_probs * reverse_log_ratio,
                 dim=-1,
             )
+            torch.distributed.all_reduce(
+                per_token_reverse_topk_kl,
+                op=torch.distributed.ReduceOp.SUM,
+                group=get_tensor_model_parallel_group(),
+            )
+            per_token_reverse_tail_kl = source_tail * (source_tail_log - target_tail_log)
+            per_token_reverse_kl = per_token_reverse_topk_kl + per_token_reverse_tail_kl
             per_token_kl_loss = mixed_kl_alpha * per_token_forward_kl + (1.0 - mixed_kl_alpha) * per_token_reverse_kl
 
-            # For R = sum_i p_i(log p_i - log q_i),
-            # dR/dz_j = p_j(1[j in S](log p_j - log q_j + 1) - A),
-            # where A = sum_i p_i(log p_i - log q_i + 1).
-            reverse_gradient_terms = vp_source_topk_probs * (vp_source_topk_logps - target_topk_logps + 1.0)
-            reverse_gradient_terms = reverse_gradient_terms * active_mask
+            # The probability weights remain differentiable even when a
+            # selected log-ratio is clamped; only d(clamp(log p_i))/dz is
+            # gated by active_mask.
+            reverse_gradient_terms = vp_source_topk_probs * (
+                reverse_log_ratio + active_mask.to(reverse_log_ratio.dtype)
+            )
             reverse_gradient_sum = reverse_gradient_terms.sum(dim=-1)
             torch.distributed.all_reduce(
                 reverse_gradient_sum,
                 op=torch.distributed.ReduceOp.SUM,
                 group=get_tensor_model_parallel_group(),
             )
-
-        torch.distributed.all_reduce(
-            per_token_kl_loss,
-            op=torch.distributed.ReduceOp.SUM,
-            group=get_tensor_model_parallel_group(),
-        )
+            reverse_tail_slope = source_tail_active * (source_tail_log - target_tail_log + 1.0)
 
         ctx.save_for_backward(
             vp_source_probs,
+            vp_source_topk_probs,
             target_topk_probs,
             target_topk_indices,
             active_mask,
             target_active_mass,
             reverse_gradient_terms,
             reverse_gradient_sum,
+            per_token_topk_mass,
+            forward_tail_scale,
+            reverse_tail_slope,
         )
         ctx.mixed_kl_alpha = mixed_kl_alpha
-
-        # For logging: mass of student probs that lands on the teacher's top-k indices.
-        per_token_topk_mass = torch.sum(vp_source_topk_probs, dim=-1)  # (b, s)
-        torch.distributed.all_reduce(
-            per_token_topk_mass,
-            op=torch.distributed.ReduceOp.SUM,
-            group=get_tensor_model_parallel_group(),
-        )
 
         # Compute the student's global top-k ids from per-rank vocab-shard candidates.
         local_topk = min(topk, partition_vocab_size)
@@ -224,7 +248,7 @@ class _VocabParallelKLDivergence(torch.autograd.Function):
         _, student_topk_positions = torch.topk(student_topk_logps, k=topk, dim=-1)
         student_topk_ids = torch.gather(student_topk_ids, dim=-1, index=student_topk_positions)
 
-        per_target_token_kl = target_topk_probs * (target_topk_logps - vp_source_topk_logps)
+        per_target_token_kl = target_topk_probs * (target_log_for_ratio - student_log_for_ratio)
         torch.distributed.all_reduce(
             per_target_token_kl,
             op=torch.distributed.ReduceOp.SUM,
@@ -259,9 +283,12 @@ class _VocabParallelKLDivergence(torch.autograd.Function):
         grad_overlap_token_advantage: torch.Tensor,
     ):
         """
-        Backprop for the per-token forward KL or mixed KL loss:
+        Backprop for K+1-class forward or mixed KL, where the final class
+        collapses all vocabulary entries outside the teacher top-k set:
             forward = sum_{i in S} q_i * (log q_i - clamp(log p_i))
+                      + q_tail * (log q_tail - log p_tail)
             reverse = sum_{i in S} p_i * (clamp(log p_i) - log q_i)
+                      + p_tail * (log p_tail - log q_tail)
             mixed = alpha * forward + (1 - alpha) * reverse
 
         where:
@@ -279,21 +306,28 @@ class _VocabParallelKLDivergence(torch.autograd.Function):
         """
         (
             vp_source_probs,
+            vp_source_topk_probs,
             target_topk_probs,
             target_topk_indices,
             active_mask,
             target_active_mass,
             reverse_gradient_terms,
             reverse_gradient_sum,
+            source_topk_mass,
+            forward_tail_scale,
+            reverse_tail_slope,
         ) = ctx.saved_tensors
         mixed_kl_alpha = ctx.mixed_kl_alpha
         forward_weight = 1.0 if mixed_kl_alpha is None else mixed_kl_alpha
         reverse_weight = 0.0 if mixed_kl_alpha is None else 1.0 - mixed_kl_alpha
 
-        # Scale by m_A: grad starts as m_A * p_j for all j on this shard.
-        grad_input = forward_weight * vp_source_probs * target_active_mass.unsqueeze(-1)
+        # The dense terms apply to every local vocabulary entry. For the tail,
+        # d p_tail / d z_j = p_j * (p_topk - 1[j in S]).
+        forward_dense_scale = target_active_mass - forward_tail_scale * source_topk_mass
+        grad_input = forward_weight * vp_source_probs * forward_dense_scale.unsqueeze(-1)
         if reverse_weight:
-            grad_input -= reverse_weight * vp_source_probs * reverse_gradient_sum.unsqueeze(-1)
+            reverse_dense_scale = -reverse_gradient_sum + reverse_tail_slope * source_topk_mass
+            grad_input += reverse_weight * vp_source_probs * reverse_dense_scale.unsqueeze(-1)
 
         topk = target_topk_indices.size(-1)
         grad_input_2d = grad_input.view(-1, grad_input.size(-1))
@@ -304,9 +338,14 @@ class _VocabParallelKLDivergence(torch.autograd.Function):
         # Index 0 is used as a dummy for top-k entries not on this shard (their q is zeroed by mask),
         # but index 0 may also be a real token index; scatter_add_ correctly accumulates duplicates.
         forward_terms = target_topk_probs_flat * active_mask.view(-1, topk).to(grad_input_2d.dtype)
-        scatter_terms = -forward_weight * forward_terms
+        source_topk_probs_flat = vp_source_topk_probs.view(-1, topk)
+        forward_tail_terms = forward_tail_scale.unsqueeze(-1).expand_as(vp_source_topk_probs).reshape(-1, topk)
+        scatter_terms = forward_weight * (-forward_terms + source_topk_probs_flat * forward_tail_terms)
         if reverse_weight:
-            scatter_terms += reverse_weight * reverse_gradient_terms.view(-1, topk)
+            reverse_tail_terms = reverse_tail_slope.unsqueeze(-1).expand_as(vp_source_topk_probs).reshape(-1, topk)
+            scatter_terms += reverse_weight * (
+                reverse_gradient_terms.view(-1, topk) - source_topk_probs_flat * reverse_tail_terms
+            )
         grad_input_2d.scatter_add_(dim=1, index=target_topk_indices_flat, src=scatter_terms)
 
         grad_input.mul_(grad_loss.unsqueeze(dim=-1))
@@ -321,7 +360,7 @@ def _compute_topk_kl(
     data_format: str,
     mixed_kl_alpha: float | None,
 ) -> dict[str, torch.Tensor]:
-    """Compute forward or mixed KL using teacher top-k log probabilities.
+    """Compute forward or mixed KL over teacher top-k plus OTHER.
 
     Args:
         student_logits: (bsz, seqlen/cp_size, vocab_size/tp_size).
@@ -373,7 +412,7 @@ def compute_forward_kl_topk(
     config: DistillationConfig,
     data_format: str,
 ) -> dict[str, torch.Tensor]:
-    """Compute forward KL on the teacher top-k support."""
+    """Compute forward KL on teacher top-k plus a collapsed OTHER category."""
     return _compute_topk_kl(
         student_logits=student_logits,
         teacher_topk_log_probs=teacher_topk_log_probs,
@@ -391,7 +430,7 @@ def compute_mixed_kl_topk(
     config: DistillationConfig,
     data_format: str,
 ) -> dict[str, torch.Tensor]:
-    """Mix forward and reverse KL on the teacher top-k support."""
+    """Mix forward and reverse KL on teacher top-k plus OTHER."""
     return _compute_topk_kl(
         student_logits=student_logits,
         teacher_topk_log_probs=teacher_topk_log_probs,
@@ -409,7 +448,7 @@ def compute_reverse_kl_topk(
     config: DistillationConfig,
     data_format: str,
 ) -> dict[str, torch.Tensor]:
-    """Compute reverse KL on the teacher top-k support."""
+    """Compute reverse KL on teacher top-k plus a collapsed OTHER category."""
     return _compute_topk_kl(
         student_logits=student_logits,
         teacher_topk_log_probs=teacher_topk_log_probs,
